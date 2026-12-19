@@ -1,0 +1,2072 @@
+# -*- coding: utf-8 -*-
+"""
+MAKALE 1 - THREE-MODALITY BIOMETRIC BENCHMARK + CLUSTERED INFERENCE
+TEK DOSYA / BAGIMSIZ CALISIR / IRIS HARIC / HAM CIFT SKORU KAYDI
+
+Veri setleri:
+  1) CASIA-FaceV5
+  2) CASIA-FingerprintV5
+  3) CASIA-Palm
+  Iris tamamen kapsam disidir.
+
+Gruplar:
+  G1: LBP, MS-LBP, HOG, Gabor, LPQ
+  G2: FaceNet (VGGFace2/CASIA-WebFace), FingerCode-like, Minutiae,
+      CompCode-variant, Ordinal-like code.
+  G3: ResNet50, ConvNeXtV2-T, EfficientNetV2-S, DINOv2-S/14
+  G4: ResNet50 + ArcFace, DINOv2-S + ArcFace, ConvNeXtV2-T + ArcFace
+
+Oturum mantigi:
+  - Bu dosya tek basina calisir; onceki kod/hucresel degisken gerektirmez.
+  - Her gorev = veri seti + yontem/model + seed.
+  - Her gorev tamamlaninca CSV ve Excel hemen guncellenir.
+  - Oturum sonu NEXT_RUN.txt ve ekrana siradaki DATASET/METHOD/SEED yazilir.
+  - Yeni oturumda START_DATASET, START_METHOD, START_SEED degistirilir.
+  - Onceki ozet Excel/CSV ve PAIR_SCORE_ARCHIVE.zip PRIOR_* listelerine eklenir.
+  - Feature cache tasinmaz; eski ham pair-score NPZ arsivi tasinir.
+  - Farkli oturum CSV dosyalari en son birlestirme betigiyle birlestirilir.
+
+NOT:
+  - Model gorevi oturum kesilmeden tamamlanamazsa o model/seed tekrar baslar.
+  - Fingerprint/Palm icin kareye esnetme yerine en-boy orani korunarak padding uygulanir.
+  - Her model/seed/protokol icin validation/test genuine-impostor ham skor ciftleri
+    ve iki ucun subject/identity kimlikleri NPZ olarak saklanir.
+  - Kisi-kumeli bootstrap ayni kisi agirliklarini tum modeller ve seed'ler boyunca
+    paylastirarak hesaplanir; modeller arasi karsilastirma eslestirilmis yapilir.
+  - Eski ozet Excel'lerinde ham cift skoru yoksa geriye donuk cluster bootstrap
+    uydurulmaz; ilgili model/seed ham skor kaydi icin yeniden calistirilir.
+  - Minutiae, degisken uzunluklu nokta listesi yerine sabit boyutlu CN uzamsal-yonelim descriptorudur.
+  - Fine-tuning 10 epoch'tur; agir gorevler icin yeterli Kaggle zamani ayirin.
+  - FaceNet/timm pretrained agirliklari icin Kaggle Internet erisimi gerekebilir.
+  - PolyU, X-Palm ve MULB bu surumde bilerek dahil edilmemistir.
+"""
+
+from __future__ import annotations
+import os, re, sys, gc, math, time, json, random, hashlib, subprocess, importlib, traceback, shutil
+from pathlib import Path
+from collections import defaultdict, Counter
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+# =============================================================================
+# 0) KULLANICININ HER YENI OTURUMDA DUZENLEYECEGI ALANLAR
+# =============================================================================
+START_DATASET = 'CASIA-Palm'
+START_METHOD = 'FT DINOv2-S+ArcFace'
+START_SEED = 11
+
+
+# Kaggle oturum suresine gore guvenli butce. Kod bu sure dolmadan yeni gorev baslatmaz.
+# Bir gorev basladiktan sonra kesilirse ayni gorev yeni oturumda bastan calisir.
+MAX_SESSION_HOURS = 8.5
+MIN_REMAINING_HOURS_TO_START_TASK = 0.30
+MIN_REMAINING_HOURS_FOR_HANDCRAFTED = 0.90
+MIN_REMAINING_HOURS_FOR_DEEP = 1.20
+MIN_REMAINING_HOURS_FOR_MINUTIAE = 2.00
+MIN_REMAINING_HOURS_FOR_FINETUNE = 3.50
+
+SEEDS = [11, 23]  #, 37, 51, 71
+OUTPUT_DIR = Path("/kaggle/working/MAKALE1_THREE_MODALITY_CLUSTER_RESULTS")
+RAW_SCORE_DIR = OUTPUT_DIR / "pair_scores"
+CLEAN_OUTPUT_AT_START = True
+
+# Onceki oturum dosyalarini Kaggle Input'a ekleyip yollarini buraya yazin.
+# CSV veya MAKALE1_PROGRESS.xlsx (All_Seed_Results sayfasi) kabul edilir.
+PRIOR_RESULT_FILES = []
+# Onceki oturumun PAIR_SCORE_ARCHIVE.zip dosyalari; cluster bootstrap icin gereklidir.
+PRIOR_PAIR_SCORE_ZIPS = []
+
+# Eski Excel'de tamamlanmis fakat ham skor arsivi olmayan G3/G4 gorevlerini
+# ham skor uretmek icin yeniden egitip degerlendirmek istiyorsaniz True yapin.
+# Bu, ozellikle ArcFace gorevlerinde ek GPU suresi gerektirir.
+REBUILD_MISSING_RAW_SCORES = True
+REBUILD_RAW_SCORE_METHODS = [
+    "FT DINOv2-S+ArcFace", "FT ConvNeXtV2-T+ArcFace",
+]
+#"ResNet50 (ImageNet)", "ConvNeXtV2-T (IN22k)", "EfficientNetV2-S", "DINOv2 ViT-S/14",
+#    "FT ResNet50+ArcFace", 
+SKIP_COMPLETED_WITH_RAW = True
+ANALYSIS_ONLY = False  # True: yalnizca yuklenen CSV/XLSX + pair score ZIP analiz edilir.
+
+# Cluster bootstrap yalnizca onceden belirlenmis ana derin modellerde calistirilir.
+# G1/G2 icin mevcut bes seed ozetlerinden seed-eslestirilmis kesifsel testler uretilir.
+CLUSTER_BOOTSTRAP_METHODS = [
+    "FT DINOv2-S+ArcFace", "FT ConvNeXtV2-T+ArcFace",
+]
+#"ResNet50 (ImageNet)", "ConvNeXtV2-T (IN22k)", "EfficientNetV2-S", "DINOv2 ViT-S/14",
+    #"FT ResNet50+ArcFace", 
+CLUSTER_BOOTSTRAP_REPLICATES = 1000  # Nihai makale analizi icin 2000-5000 onerilir.
+CLUSTER_BOOTSTRAP_RANDOM_SEED = 20261121
+MIN_SEEDS_FOR_PAIRED_CLUSTER_TEST = 3
+SAVE_RAW_PAIR_SCORES = True
+
+# =============================================================================
+# 1) DENey AYARLARI
+# =============================================================================
+CFG = {
+    "SPLIT_FRACS": (0.60, 0.20, 0.20),
+    "MIN_SAMPLES_PER_IDENTITY": 2,
+    "MAX_GENUINE_PAIRS_PER_ID": 30,
+    "IMPOSTOR_RATIO": 20,
+    "MIN_IMPOSTOR_PAIRS": 10000,
+    "MAX_IMPOSTOR_PAIRS": 50000,
+    "MIN_VAL_IMPOSTORS_FOR_FAR": 10000,
+    "TARGET_FARS": (1e-2, 1e-3),
+    "HC_SIZE": 128,
+    "FINGER_HC_SIZE": 128,
+    "MINUTIAE_INPUT_SIZE": 256,
+    "MINUTIAE_MAX_SIDE": 256,
+    "MINUTIAE_MAX_POINTS": 120,
+    "MINUTIAE_ORIENTATION_BINS": 8,
+    "MINUTIAE_GRID_LEVELS": (1, 2, 4),
+    "BATCH_SIZE": 64,
+    "NUM_WORKERS": 0,
+    "PRETRAINED": True,
+    "FT_EPOCHS": 10,
+    "FT_LR": 3e-4,
+    "FT_BATCH_SIZE": 32,
+    "FT_EMB_DIM": 512,
+    "MAX_RANK1_COMPARISONS": 3_000_000,
+    "MAX_HANDCRAFTED_RANK1_COMPARISONS": 50000,
+    "DEDUP_WITHIN_IDENTITY": True,
+}
+IMG_EXTS = {".bmp", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".pgm"}
+CACHE_VERSION = 8
+
+# =============================================================================
+# 2) VERI SETI TANIMLARI - YALNIZCA DORT CASIA VERI SETI
+# =============================================================================
+INPUT_ROOT = "/kaggle/input"
+DATASETS = {
+    "CASIA-FaceV5": {
+        "candidates": [
+            f"{INPUT_ROOT}/datasets/aykutdurgut/casia-face/Face",
+            f"{INPUT_ROOT}/casia-face/Face",
+        ],
+        "root_suffix": "Face", "modality": "face", "parser": "casia_face",
+        "official": "CASIA-FaceV5: yaygin tanim 500 kisi ve 2.500 goruntu; Kaggle kopyasi audit ile dogrulanir.",
+    },
+    "CASIA-FingerprintV5": {
+        "candidates": [
+            f"{INPUT_ROOT}/datasets/aykutdurgut/casia-finger",
+            f"{INPUT_ROOT}/casia-finger",
+            f"{INPUT_ROOT}/datasets/aykutdurgut/casia-fingerprint",
+            f"{INPUT_ROOT}/casia-fingerprint",
+        ],
+        "root_suffix": "casia-finger", "modality": "finger", "parser": "casia_finger",
+        "official": "CASIA-FingerprintV5: yaygin tanim 500 kisi, 8 parmak ve her parmak icin ornekler; kopya audit edilir.",
+    },
+    "CASIA-Palm": {
+        "candidates": [
+            f"{INPUT_ROOT}/datasets/aykutdurgut/casi-palm-roi",
+            f"{INPUT_ROOT}/casi-palm-roi",
+            f"{INPUT_ROOT}/datasets/aykutdurgut/casia-palm",
+            f"{INPUT_ROOT}/casia-palm",
+        ],
+        "root_suffix": "casi-palm-roi", "modality": "palm", "parser": "casia_palm",
+        "official": "CASIA Palmprint: kullanilan Kaggle ROI surumunun kisi/goruntu sayisi audit dosyasinda raporlanir.",
+    },
+}
+
+# G3: kullanicinin istedigi temel on-egitimli mimariler. DINOv2-S ile sinirli tutuldu.
+ZS_MODELS = {
+    "ResNet50 (ImageNet)": ("resnet50.a1_in1k", 224),
+    "ConvNeXtV2-T (IN22k)": ("convnextv2_tiny.fcmae_ft_in22k_in1k", 224),
+    "EfficientNetV2-S": ("tf_efficientnetv2_s.in21k_ft_in1k", 224),
+    "DINOv2 ViT-S/14": ("vit_small_patch14_dinov2.lvd142m", 224),
+}
+FT_MODELS = [
+    ("FT ResNet50+ArcFace", "resnet50.a1_in1k", 224),
+    ("FT DINOv2-S+ArcFace", "vit_small_patch14_dinov2.lvd142m", 224),
+    ("FT ConvNeXtV2-T+ArcFace", "convnextv2_tiny.fcmae_ft_in22k_in1k", 224),
+]
+
+METHOD_NOTES = pd.DataFrame([
+    {"method":"Minutiae (CN-based)", "implementation":"Crossing-number (CN=1/3) minutiae candidates; 1x1+2x2+4x4 spatial pyramid with 8 orientation bins and two minutiae types; cosine similarity.", "scientific_note":"A reproducible CN-based minutiae descriptor variant, not a complete reproduction of a commercial/ISO minutiae matcher or a specific published matcher."},
+    {"method":"FingerCode-like", "implementation":"Gabor ring-sector descriptor variant.", "scientific_note":"FingerCode-like implementation; do not claim exact reproduction of the original algorithm."},
+    {"method":"CompCode-variant", "implementation":"Six-orientation Gabor code with small translational shift search.", "scientific_note":"CompCode-inspired implementation variant."},
+    {"method":"Ordinal-like code", "implementation":"Three directional ordinal filters with shift-tolerant Hamming score.", "scientific_note":"Ordinal-code-inspired implementation variant."},
+    {"method":"Fingerprint and Palm images", "implementation":"Aspect-ratio-preserving resize with centered neutral padding.", "scientific_note":"Avoids anisotropic stretching into a square. Face crops remain square and retain the earlier face preprocessing path."},
+])
+
+# =============================================================================
+# 3) YARDIMCILAR / PAKETLER / SEED
+# =============================================================================
+def log(*args):
+    print(time.strftime("[%H:%M:%S]"), *args, flush=True)
+
+def ensure_package(package: str, import_name: Optional[str] = None, extra: Sequence[str] = ()) -> bool:
+    name = import_name or package
+    try:
+        importlib.import_module(name)
+        return True
+    except Exception:
+        pass
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *extra, package])
+        importlib.invalidate_caches()
+        importlib.import_module(name)
+        return True
+    except Exception as exc:
+        log(f"[PAKET HATASI] {package}: {type(exc).__name__}: {exc}")
+        return False
+
+def install_requirements():
+    requirements = [
+        ("opencv-python-headless", "cv2"),
+        ("scikit-image", "skimage"),
+        ("scipy", "scipy"),
+        ("scikit-learn", "sklearn"),
+        ("timm", "timm"),
+        ("openpyxl", "openpyxl"),
+        ("Pillow", "PIL"),
+    ]
+    for package, imp in requirements:
+        if not ensure_package(package, imp):
+            raise RuntimeError(f"Gerekli paket yuklenemedi: {package}")
+    # FaceNet opsiyonel paketidir; ilgili iki gorevde yuklenemezse gorev hatali kaydedilir.
+
+def seed_everything(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    try:
+        import torch
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.deterministic = False
+    except Exception:
+        pass
+
+def get_device():
+    import torch
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+def normalize_number(value: Any, width: int = 3) -> str:
+    m = re.search(r"(\d+)", str(value))
+    if not m:
+        return str(value).strip().lower()
+    return str(int(m.group(1))).zfill(width)
+
+def file_signature(path: str) -> str:
+    st = os.stat(path)
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+def full_md5(path: str, chunk: int = 4 * 1024 * 1024) -> str:
+    """Dosyanin tam iceriginden MD5; ayni dosyanin farkli kimliklerde kullanilmasini audit eder."""
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        while True:
+            block = f.read(chunk)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+# =============================================================================
+# 4) VERI SETI KOKU VE DOSYA ADI AYRISTIRMA
+# =============================================================================
+def resolve_root(name: str, cfg: dict) -> Optional[str]:
+    for candidate in cfg.get("candidates", []):
+        if os.path.isdir(candidate):
+            return candidate
+    target = cfg.get("root_suffix", "").lower()
+    matches = []
+    for dp, dirs, _ in os.walk(INPUT_ROOT):
+        base = os.path.basename(dp).lower()
+        if base == target or (target and target in base):
+            matches.append(dp)
+        depth = dp.count(os.sep) - INPUT_ROOT.count(os.sep)
+        if depth > 9:
+            dirs[:] = []
+    if not matches:
+        # Son fallback: veri seti adinin anahtarini path icinde ara.
+        key = {"CASIA-FaceV5": "face", "CASIA-FingerprintV5": "finger", "CASIA-Palm": "palm"}[name]
+        for dp, dirs, _ in os.walk(INPUT_ROOT):
+            if key in dp.lower() and any(x in os.path.basename(dp).lower() for x in ("roi", "face", "finger", "palm")):
+                matches.append(dp)
+            depth = dp.count(os.sep) - INPUT_ROOT.count(os.sep)
+            if depth > 9:
+                dirs[:] = []
+    if not matches:
+        return None
+    matches.sort(key=lambda p: (p.count(os.sep), len(p)))
+    return matches[0]
+
+def parse_path(parser: str, path: str, root: str) -> Optional[dict]:
+    rel = os.path.relpath(path, root).replace("\\", "/")
+    parts = rel.split("/")
+    stem = Path(path).stem
+
+    if parser == "casia_face":
+        # Standart CASIA FaceV5: 000/000_0.bmp. Farkli kopyalarda folder adi subject'tir.
+        subject = parts[0] if len(parts) > 1 else stem.split("_")[0]
+        if not re.search(r"\d+", str(subject)):
+            return None
+        sid = normalize_number(subject)
+        return dict(subject=f"FACE_{sid}", side="NA", instance="face", identity=f"FACE_{sid}", band="")
+
+    if parser == "casia_finger":
+        # Ornek: 000/L/000_L1_4.bmp
+        m = re.match(r"^(\d+)_([LR])([0-3])_(\d+)$", stem, flags=re.I)
+        if not m:
+            # Bazı kopyalarda dosya adi klasor seviyesine gore degisebilir.
+            m = re.search(r"(\d+)_([LR])([0-3])_(\d+)", stem, flags=re.I)
+        if not m:
+            return None
+        sid, side, finger, _sample = m.groups()
+        sid = normalize_number(sid)
+        side = side.upper()
+        return dict(subject=f"CF_{sid}", side=side, instance=f"{side}{finger}",
+                    identity=f"CF_{sid}_{side}{finger}", band=str(finger))
+
+    if parser == "casia_palm":
+        # Ornek: 0001/0001_m_l_01.jpg
+        m = re.match(r"^(\d+)_([mf])_([lr])_(\d+)$", stem, flags=re.I)
+        if not m:
+            m = re.search(r"(\d+)_([mf])_([lr])_(\d+)", stem, flags=re.I)
+        if not m:
+            return None
+        sid, _sex, side, _sample = m.groups()
+        sid = normalize_number(sid, 4)
+        side = side.upper()
+        return dict(subject=f"PALM_{sid}", side=side, instance=side,
+                    identity=f"PALM_{sid}_{side}", band="")
+
+    raise ValueError(f"Bilinmeyen parser: {parser}")
+
+def build_manifest(dataset_names: Sequence[str]) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    records, audits = [], []
+    for name in dataset_names:
+        cfg = DATASETS[name]
+        root = resolve_root(name, cfg)
+        if root is None:
+            audits.append(dict(dataset=name, status="ROOT_NOT_FOUND", root="", official=cfg["official"]))
+            log(f"[VERI SETI BULUNAMADI] {name}. Kaggle Input yolunu kontrol edin.")
+            continue
+        paths = sorted(str(p) for p in Path(root).rglob("*") if p.is_file() and p.suffix.lower() in IMG_EXTS)
+        rows, bad, duplicate, cross_label_dup = [], 0, 0, 0
+        seen_identity_hash = set()
+        hash_to_labels = defaultdict(set)
+        for p in paths:
+            parsed = parse_path(cfg["parser"], p, root)
+            if parsed is None:
+                bad += 1
+                continue
+            digest = full_md5(p)
+            hash_to_labels[digest].add(parsed["identity"])
+            key = (parsed["identity"], digest)
+            if CFG["DEDUP_WITHIN_IDENTITY"] and key in seen_identity_hash:
+                duplicate += 1
+                continue
+            seen_identity_hash.add(key)
+            rows.append({**parsed, "dataset": name, "modality": cfg["modality"], "path": p,
+                         "file_size": os.path.getsize(p), "file_signature": file_signature(p), "md5": digest})
+        cross_label_dup = sum(1 for labs in hash_to_labels.values() if len(labs) > 1)
+        d = pd.DataFrame(rows)
+        if d.empty:
+            audits.append(dict(dataset=name, status="NO_PARSED_IMAGES", root=root,
+                               files_found=len(paths), parse_failed=bad, official=cfg["official"]))
+            continue
+        counts = d.groupby("identity").size()
+        side_counts = Counter(d.side)
+        audits.append(dict(
+            dataset=name, status="OK", root=root, modality=cfg["modality"],
+            files_found=len(paths), parsed_images=len(d), parse_failed=bad,
+            duplicate_within_identity_removed=duplicate,
+            exact_file_hash_used_by_multiple_identities=cross_label_dup,
+            subjects=int(d.subject.nunique()), biometric_identities=int(d.identity.nunique()),
+            left_images=side_counts.get("L", 0), right_images=side_counts.get("R", 0),
+            side_not_applicable=side_counts.get("NA", 0),
+            min_images_per_identity=int(counts.min()), mean_images_per_identity=float(counts.mean()),
+            max_images_per_identity=int(counts.max()), official_description=cfg["official"],
+            example_relative_path=os.path.relpath(d.path.iloc[0], root),
+            example_subject=d.subject.iloc[0], example_identity=d.identity.iloc[0],
+        ))
+        records.append(d)
+        log(f"{name}: images={len(d)} | subjects={d.subject.nunique()} | identities={d.identity.nunique()} | parse_fail={bad}")
+    manifest = pd.concat(records, ignore_index=True) if records else pd.DataFrame()
+    return manifest, pd.DataFrame(audits)
+
+def filter_min_samples(df: pd.DataFrame, minimum: int) -> pd.DataFrame:
+    if df.empty:
+        return df.copy()
+    counts = df.groupby("identity").path.transform("size")
+    return df.loc[counts >= minimum].copy().reset_index(drop=True)
+
+# =============================================================================
+# 5) KISI-DISJONT SPLIT VE CIFT OLUSTURMA
+# =============================================================================
+def subject_split(df: pd.DataFrame, seed: int, fracs=(0.6, 0.2, 0.2)):
+    subjects = np.array(sorted(df.subject.unique()), dtype=object)
+    if len(subjects) < 5:
+        raise ValueError(f"Kisi-ayrik split icin cok az kisi: {len(subjects)}")
+    rng = np.random.RandomState(seed)
+    rng.shuffle(subjects)
+    n = len(subjects)
+    n_train = max(1, int(round(fracs[0] * n)))
+    n_val = max(1, int(round(fracs[1] * n)))
+    if n_train + n_val >= n:
+        n_train, n_val = max(1, n - 2), 1
+    train_s = set(subjects[:n_train])
+    val_s = set(subjects[n_train:n_train+n_val])
+    test_s = set(subjects[n_train+n_val:])
+    tr = df[df.subject.isin(train_s)].copy().reset_index(drop=True)
+    va = df[df.subject.isin(val_s)].copy().reset_index(drop=True)
+    te = df[df.subject.isin(test_s)].copy().reset_index(drop=True)
+    assert not (set(tr.subject) & set(va.subject))
+    assert not (set(tr.subject) & set(te.subject))
+    assert not (set(va.subject) & set(te.subject))
+    return tr, va, te
+
+def _unique_genuine_pairs(indices: List[int], rng: np.random.RandomState, cap: int):
+    n = len(indices)
+    if n < 2:
+        return []
+    total = n * (n - 1) // 2
+    if total <= cap:
+        return [(min(indices[a], indices[b]), max(indices[a], indices[b]))
+                for a in range(n) for b in range(a+1, n)]
+    # Pair-index space icinden tekrarsiz sec; n genellikle kucuktur.
+    chosen = rng.choice(total, size=cap, replace=False)
+    out = []
+    for k in chosen:
+        rem = int(k)
+        for a in range(n - 1):
+            width = n - a - 1
+            if rem < width:
+                b = a + 1 + rem
+                out.append((min(indices[a], indices[b]), max(indices[a], indices[b])))
+                break
+            rem -= width
+    return out
+
+def make_pairs(identity_ids, subject_ids, seed: int, protocol="different_identity"):
+    ids = np.asarray(identity_ids, dtype=object)
+    subs = np.asarray(subject_ids, dtype=object)
+    if len(ids) != len(subs) or len(ids) < 2:
+        raise ValueError("ids/subjects boyutlari uyusmuyor veya ornek sayisi yetersiz")
+    if protocol not in ("different_identity", "different_subject"):
+        raise ValueError(protocol)
+    rng = np.random.RandomState(int(seed) + 104729)
+    by_id = defaultdict(list)
+    for i, ident in enumerate(ids):
+        by_id[str(ident)].append(i)
+    genuine = []
+    for ident in sorted(by_id):
+        genuine.extend(_unique_genuine_pairs(by_id[ident], rng, CFG["MAX_GENUINE_PAIRS_PER_ID"]))
+    genuine = sorted(set(genuine))
+    if not genuine:
+        raise ValueError("Genuine cift olusturulamadi")
+    target_imp = min(max(len(genuine) * CFG["IMPOSTOR_RATIO"], CFG["MIN_IMPOSTOR_PAIRS"]), CFG["MAX_IMPOSTOR_PAIRS"])
+    names = sorted(by_id)
+    groups, caps = [], []
+    for a_i in range(len(names)-1):
+        a = names[a_i]
+        ia = by_id[a]
+        for b in names[a_i+1:]:
+            ib = by_id[b]
+            if protocol == "different_subject" and str(subs[ia[0]]) == str(subs[ib[0]]):
+                continue
+            groups.append((ia, ib))
+            caps.append(len(ia) * len(ib))
+    if not caps:
+        raise ValueError("Impostor grubu olusturulamadi")
+    caps = np.asarray(caps, dtype=np.int64)
+    take_total = min(int(target_imp), int(caps.sum()))
+    qf = caps.astype(np.float64) / max(1, int(caps.sum())) * take_total
+    quotas = np.floor(qf).astype(np.int64)
+    rem = int(take_total - quotas.sum())
+    if rem:
+        quotas[np.argsort(-(qf-quotas), kind="stable")[:rem]] += 1
+    imp_parts = []
+    for (ia, ib), cap, take in zip(groups, caps, quotas):
+        take, cap = int(take), int(cap)
+        if take <= 0:
+            continue
+        if take == cap:
+            offsets = np.arange(cap, dtype=np.int64)
+            rng.shuffle(offsets)
+        else:
+            offsets = rng.choice(cap, size=take, replace=False).astype(np.int64)
+        aa = np.asarray(ia, dtype=np.int64)[offsets // len(ib)]
+        bb = np.asarray(ib, dtype=np.int64)[offsets % len(ib)]
+        imp_parts.append(np.column_stack((np.minimum(aa, bb), np.maximum(aa, bb))))
+    impostor = np.concatenate(imp_parts, axis=0) if imp_parts else np.empty((0,2), np.int64)
+    if len(impostor):
+        impostor = np.unique(impostor, axis=0)
+    genuine_arr = np.asarray(genuine, dtype=np.int64).reshape(-1,2)
+    all_pairs = np.concatenate([genuine_arr, impostor], axis=0)
+    y = np.concatenate([np.ones(len(genuine_arr), np.int8), np.zeros(len(impostor), np.int8)])
+    order = rng.permutation(len(y))
+    return all_pairs[order,0], all_pairs[order,1], y[order]
+
+# =============================================================================
+# 6) METRIKLER
+# =============================================================================
+def eer_from_scores(y, scores):
+    from sklearn.metrics import roc_curve
+    fpr, tpr, thresholds = roc_curve(y, scores, drop_intermediate=True)
+    fnr = 1.0 - tpr
+    diff = fpr - fnr
+    crossings = np.where(diff[:-1] * diff[1:] <= 0)[0]
+    if len(crossings):
+        i = int(crossings[0])
+        den = diff[i+1] - diff[i]
+        alpha = 0.0 if abs(den) < 1e-15 else float(-diff[i] / den)
+        alpha = min(max(alpha, 0.0), 1.0)
+        eer = float(fpr[i] + alpha * (fpr[i+1] - fpr[i]))
+        t0, t1 = thresholds[i], thresholds[i+1]
+        thr = float(t0 + alpha*(t1-t0)) if np.isfinite(t0) and np.isfinite(t1) else float(t1 if np.isfinite(t1) else t0)
+        return eer, thr
+    k = int(np.nanargmin(np.abs(diff)))
+    return float((fpr[k]+fnr[k])/2), float(thresholds[k])
+
+def threshold_at_far(validation_impostor_scores, target_far, min_trials):
+    s = np.asarray(validation_impostor_scores, dtype=np.float64)
+    s = s[np.isfinite(s)]
+    if len(s) < min_trials:
+        return float("nan")
+    desc = np.sort(s)[::-1]
+    allowed = int(math.floor(target_far * len(desc)))
+    if allowed <= 0:
+        return float(np.nextafter(desc[0], np.inf))
+    if allowed >= len(desc):
+        return float(np.nextafter(desc[-1], -np.inf))
+    return float(np.nextafter(desc[allowed], np.inf))
+
+def metric_bundle(y, scores, val_y, val_scores):
+    from sklearn.metrics import roc_auc_score
+    y = np.asarray(y, dtype=np.int8)
+    scores = np.nan_to_num(np.asarray(scores, dtype=np.float64), nan=-1e6, posinf=1e6, neginf=-1e6)
+    val_y = np.asarray(val_y, dtype=np.int8)
+    val_scores = np.nan_to_num(np.asarray(val_scores, dtype=np.float64), nan=-1e6, posinf=1e6, neginf=-1e6)
+    genuine, impostor = scores[y==1], scores[y==0]
+    val_imp = val_scores[val_y==0]
+    eer, eer_thr = eer_from_scores(y, scores)
+    out = {
+        "EER_pct": 100*eer, "EER_threshold_test_ROC": eer_thr,
+        "AUC": float(roc_auc_score(y, scores)) if len(np.unique(y)) == 2 else np.nan,
+        "n_genuine_test": int(len(genuine)), "n_impostor_test": int(len(impostor)),
+        "n_impostor_validation": int(len(val_imp)),
+        "genuine_score_mean": float(genuine.mean()) if len(genuine) else np.nan,
+        "impostor_score_mean": float(impostor.mean()) if len(impostor) else np.nan,
+    }
+    for far in CFG["TARGET_FARS"]:
+        key = f"FAR_{far:g}"
+        thr = threshold_at_far(val_imp, far, CFG["MIN_VAL_IMPOSTORS_FOR_FAR"])
+        if not np.isfinite(thr) or not len(genuine):
+            out[f"TAR_at_{key}_pct"] = np.nan
+            out[f"FMR_validation_at_{key}_pct"] = np.nan
+            out[f"FMR_test_at_{key}_pct"] = np.nan
+            out[f"threshold_from_validation_{key}"] = np.nan
+            out[f"validation_trials_sufficient_{key}"] = False
+        else:
+            out[f"TAR_at_{key}_pct"] = 100*float(np.mean(genuine >= thr))
+            out[f"FMR_validation_at_{key}_pct"] = 100*float(np.mean(val_imp >= thr))
+            out[f"FMR_test_at_{key}_pct"] = 100*float(np.mean(impostor >= thr)) if len(impostor) else np.nan
+            out[f"threshold_from_validation_{key}"] = float(thr)
+            out[f"validation_trials_sufficient_{key}"] = True
+    if len(genuine) and len(impostor):
+        denom = math.sqrt(0.5*(genuine.var()+impostor.var())+1e-12)
+        out["d_prime"] = float(abs(genuine.mean()-impostor.mean())/denom)
+    else:
+        out["d_prime"] = np.nan
+    return out
+
+# =============================================================================
+# 7) GORUNTU ON ISLEME
+# =============================================================================
+_FACE_HAAR = None
+_FACE_FALLBACK_COUNT = 0
+
+def read_gray(path):
+    import cv2
+    im = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    if im is None:
+        from PIL import Image, ImageOps
+        im = np.asarray(ImageOps.exif_transpose(Image.open(path)).convert("L"))
+    return im
+
+def read_rgb(path):
+    import cv2
+    im = cv2.imread(path, cv2.IMREAD_COLOR)
+    if im is None:
+        from PIL import Image, ImageOps
+        rgb = np.asarray(ImageOps.exif_transpose(Image.open(path)).convert("RGB"))
+        return rgb
+    return cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
+
+def face_crop(rgb, size=128, margin=0.25):
+    global _FACE_HAAR, _FACE_FALLBACK_COUNT
+    import cv2
+    h, w = rgb.shape[:2]
+    if _FACE_HAAR is None:
+        _FACE_HAAR = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    det = _FACE_HAAR.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(35,35))
+    if len(det):
+        x, y, ww, hh = max(det, key=lambda r:r[2]*r[3])
+        side = max(ww,hh)*(1+margin)
+        cx,cy=x+ww/2,y+hh/2
+        xa,ya=max(0,int(cx-side/2)),max(0,int(cy-side/2))
+        xb,yb=min(w,int(cx+side/2)),min(h,int(cy+side/2))
+        crop=rgb[ya:yb,xa:xb]
+    else:
+        _FACE_FALLBACK_COUNT += 1
+        side=min(h,w)
+        x,y=(w-side)//2,(h-side)//2
+        crop=rgb[y:y+side,x:x+side]
+    if crop.size == 0:
+        crop=rgb
+    return cv2.resize(crop,(size,size),interpolation=cv2.INTER_AREA)
+
+def resize_preserve_pad(image, size, pad_value=127):
+    """Resize without changing aspect ratio; center-pad to a size x size canvas."""
+    import cv2
+    arr=np.asarray(image)
+    h,w=arr.shape[:2]
+    if h<1 or w<1:
+        raise ValueError(f"Gecersiz goruntu boyutu: {arr.shape}")
+    scale=min(float(size)/float(w),float(size)/float(h))
+    nw=max(1,min(int(size),int(round(w*scale))))
+    nh=max(1,min(int(size),int(round(h*scale))))
+    interpolation=cv2.INTER_AREA if scale<1 else cv2.INTER_CUBIC
+    resized=cv2.resize(arr,(nw,nh),interpolation=interpolation)
+    if arr.ndim==2:
+        canvas=np.full((size,size),pad_value,dtype=arr.dtype)
+    else:
+        canvas=np.full((size,size,arr.shape[2]),pad_value,dtype=arr.dtype)
+    x0=(size-nw)//2; y0=(size-nh)//2
+    canvas[y0:y0+nh,x0:x0+nw]=resized
+    return canvas
+
+def load_gray_for_method(path, modality, size):
+    import cv2
+    if modality == "face":
+        # Face crop is already square; this preserves the earlier face pipeline.
+        return cv2.cvtColor(face_crop(read_rgb(path),size),cv2.COLOR_RGB2GRAY)
+    return resize_preserve_pad(read_gray(path),size,pad_value=127)
+
+def load_rgb_for_model(path, modality, size):
+    import cv2
+    if modality == "face":
+        # Exact square crop path retained for comparability with the completed Face runs.
+        rgb=face_crop(read_rgb(path),min(size,160))
+        if rgb.shape[:2] != (size,size):
+            rgb=cv2.resize(rgb,(size,size),interpolation=cv2.INTER_AREA)
+        return rgb
+    gray=resize_preserve_pad(read_gray(path),size,pad_value=127)
+    return np.repeat(gray[:,:,None],3,axis=2)
+
+# =============================================================================
+# 8) KLASIK VE MODALITEYE OZGU OZELLIKLER
+# =============================================================================
+def lbp_feature(gray, grid=(4,4), scales=((8,1),)):
+    from skimage.feature import local_binary_pattern
+    feats=[]; h,w=gray.shape
+    for P,R in scales:
+        method="nri_uniform" if P==8 else "uniform"
+        code=local_binary_pattern(gray,P,R,method=method)
+        bins=59 if method=="nri_uniform" else P+2
+        for i in range(grid[0]):
+            for j in range(grid[1]):
+                cell=code[i*h//grid[0]:(i+1)*h//grid[0],j*w//grid[1]:(j+1)*w//grid[1]]
+                hist,_=np.histogram(cell,bins=bins,range=(0,bins))
+                feats.append(hist.astype(np.float32)/(hist.sum()+1e-9))
+    return np.concatenate(feats).astype(np.float32)
+
+def hog_feature(gray):
+    from skimage.feature import hog
+    return hog(gray,orientations=9,pixels_per_cell=(16,16),cells_per_block=(2,2),block_norm="L2-Hys",feature_vector=True).astype(np.float32)
+
+def gabor_feature(gray, grid=(4,4)):
+    import cv2
+    im=gray.astype(np.float32)/255.; feats=[]; h,w=gray.shape
+    for wavelength in (4,6,8,11,16):
+        for ori in range(8):
+            k=cv2.getGaborKernel((21,21),0.56*wavelength,np.pi*ori/8,wavelength,0.5,0,ktype=cv2.CV_32F)
+            response=np.abs(cv2.filter2D(im,cv2.CV_32F,k))
+            for i in range(grid[0]):
+                for j in range(grid[1]):
+                    cell=response[i*h//grid[0]:(i+1)*h//grid[0],j*w//grid[1]:(j+1)*w//grid[1]]
+                    feats.extend([float(cell.mean()),float(cell.std())])
+    return np.asarray(feats,np.float32)
+
+def lpq_feature(gray, win=7, grid=(4,4)):
+    from scipy.signal import convolve2d
+    f=gray.astype(np.float64); r=(win-1)//2; x=np.arange(-r,r+1); a=1./win
+    w0=np.ones_like(x,dtype=np.complex128); w1=np.exp(-2j*np.pi*a*x); w2=np.conj(w1)
+    def c2(row,col):
+        return convolve2d(convolve2d(f,row[None,:],mode="valid"),col[:,None],mode="valid")
+    responses=[c2(w1,w0),c2(w0,w1),c2(w1,w1),c2(w1,w2)]
+    comps=[]
+    for z in responses: comps.extend([z.real,z.imag])
+    code=np.zeros_like(comps[0],dtype=np.uint16)
+    for bit,c in enumerate(comps): code |= ((c>0).astype(np.uint16)<<bit)
+    h,w=code.shape; feats=[]
+    for i in range(grid[0]):
+        for j in range(grid[1]):
+            cell=code[i*h//grid[0]:(i+1)*h//grid[0],j*w//grid[1]:(j+1)*w//grid[1]]
+            hist,_=np.histogram(cell,bins=256,range=(0,256))
+            feats.append(hist.astype(np.float32)/(hist.sum()+1e-9))
+    return np.concatenate(feats).astype(np.float32)
+
+def compcode_kernels(size=35,n_orient=6):
+    import cv2
+    kernels=[]
+    for j in range(n_orient):
+        k=cv2.getGaborKernel((size,size),4.6,np.pi*j/n_orient,12.,1.,0,ktype=cv2.CV_32F)
+        kernels.append(k-k.mean())
+    return kernels
+
+def compcode_feature(gray,size=128,out=32):
+    import cv2
+    im=cv2.resize(gray,(size,size)).astype(np.float32)/255.
+    responses=np.stack([cv2.filter2D(im,cv2.CV_32F,k) for k in compcode_kernels()])
+    code=np.argmin(responses,axis=0).astype(np.uint8)
+    step=size//out
+    return code[step//2::step,step//2::step][:out,:out]
+
+def ordinal_feature(gray,size=128,out=32):
+    import cv2
+    im=cv2.resize(gray,(size,size)).astype(np.float32)/255.
+    y,x=np.mgrid[-15:16,-15:16].astype(np.float32); sx,sy=5.,1.2
+    bits=[]; step=size//out
+    def gauss(theta):
+        xx=x*np.cos(theta)+y*np.sin(theta); yy=-x*np.sin(theta)+y*np.cos(theta)
+        return np.exp(-(xx**2)/(2*sx**2)-(yy**2)/(2*sy**2))
+    for theta in (0,np.pi/6,np.pi/3):
+        kernel=gauss(theta)-gauss(theta+np.pi/2)
+        kernel=(kernel/(np.abs(kernel).sum()+1e-12)).astype(np.float32)
+        response=cv2.filter2D(im,cv2.CV_32F,kernel)
+        bits.append((response>0)[step//2::step,step//2::step][:out,:out])
+    return np.stack(bits).astype(np.uint8)
+
+def orientation_field(gray,block=16):
+    import cv2
+    gx=cv2.Sobel(gray.astype(np.float32),cv2.CV_32F,1,0,ksize=3)
+    gy=cv2.Sobel(gray.astype(np.float32),cv2.CV_32F,0,1,ksize=3)
+    gxx=cv2.boxFilter(gx*gx,-1,(block,block)); gyy=cv2.boxFilter(gy*gy,-1,(block,block)); gxy=cv2.boxFilter(gx*gy,-1,(block,block))
+    theta=.5*np.arctan2(2*gxy,gxx-gyy)+np.pi/2
+    s2=cv2.GaussianBlur(np.sin(2*theta),(0,0),3); c2=cv2.GaussianBlur(np.cos(2*theta),(0,0),3)
+    coherence=np.sqrt((gxx-gyy)**2+4*gxy**2)/(gxx+gyy+1e-6)
+    return .5*np.arctan2(s2,c2),coherence
+
+def fp_enhance(gray,freq=1/9.,n_orient=16):
+    import cv2
+    g=gray.astype(np.float32); g=(g-g.mean())/(g.std()+1e-6)
+    mean=cv2.boxFilter(g,-1,(16,16)); var=cv2.boxFilter(g*g,-1,(16,16))-mean*mean
+    mask=(var>.25*var.mean()).astype(np.uint8)
+    mask=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((15,15),np.uint8)); mask=cv2.erode(mask,np.ones((9,9),np.uint8))
+    theta,coherence=orientation_field(g); wavelength=1./freq; responses=[]
+    for k in range(n_orient):
+        angle=np.pi*k/n_orient
+        kernel=cv2.getGaborKernel((17,17),4.,angle+np.pi/2,wavelength,1.,0,ktype=cv2.CV_32F)
+        responses.append(cv2.filter2D(g,cv2.CV_32F,kernel-kernel.mean()))
+    responses=np.stack(responses)
+    idx=(np.round((theta%np.pi)/np.pi*n_orient).astype(int))%n_orient
+    enhanced=np.take_along_axis(responses,idx[None],axis=0)[0]
+    return enhanced,mask,theta,coherence
+
+def minutiae_extract(gray, max_side=None, max_points=None):
+    """CN-based minutiae spatial/orientation-pyramid descriptor (fixed length).
+
+    This is deliberately labelled as an implementation variant. It detects ridge
+    endings/bifurcations with crossing number on a skeleton, then encodes their
+    normalized locations, type and local orientation in a fixed-length descriptor.
+    It is NOT represented as a standards-compliant or exact published matcher.
+    """
+    import cv2
+    from skimage.morphology import skeletonize
+
+    max_side=int(max_side or CFG["MINUTIAE_MAX_SIDE"])
+    max_points=int(max_points or CFG["MINUTIAE_MAX_POINTS"])
+    orientation_bins=int(CFG["MINUTIAE_ORIENTATION_BINS"])
+    levels=tuple(CFG["MINUTIAE_GRID_LEVELS"])
+
+    g=np.asarray(gray)
+    if g.ndim==3:
+        g=cv2.cvtColor(g,cv2.COLOR_RGB2GRAY)
+    g=np.clip(g,0,255).astype(np.uint8)
+    h,w=g.shape
+    scale=min(1.0,float(max_side)/float(max(h,w)))
+    if scale<1.0:
+        nw=max(1,int(round(w*scale))); nh=max(1,int(round(h*scale)))
+        g=cv2.resize(g,(nw,nh),interpolation=cv2.INTER_AREA)
+    h,w=g.shape
+
+    # Local contrast enhancement and adaptive ridge binarization.
+    clahe=cv2.createCLAHE(clipLimit=2.0,tileGridSize=(8,8))
+    enhanced=clahe.apply(g)
+    f=enhanced.astype(np.float32)
+    local_mean=cv2.boxFilter(f,cv2.CV_32F,(15,15),normalize=True)
+    local_sq=cv2.boxFilter(f*f,cv2.CV_32F,(15,15),normalize=True)
+    local_std=np.sqrt(np.maximum(local_sq-local_mean*local_mean,0.0))
+    contrast_cut=max(3.0,float(np.percentile(local_std,35)))
+    foreground=local_std>=contrast_cut
+    # CASIA fingerprint ridges are normally darker than their local neighborhood.
+    ridge=(f<local_mean) & foreground
+    ridge[:5,:]=False; ridge[-5:,:]=False; ridge[:,:5]=False; ridge[:,-5:]=False
+
+    # Skeletonize; OpenCV contrib is used when present, otherwise scikit-image.
+    ridge_u8=(ridge.astype(np.uint8)*255)
+    try:
+        if hasattr(cv2,"ximgproc") and hasattr(cv2.ximgproc,"thinning"):
+            skel=(cv2.ximgproc.thinning(ridge_u8)>0)
+        else:
+            skel=skeletonize(ridge)
+    except Exception:
+        skel=skeletonize(ridge)
+    skel=np.asarray(skel,dtype=np.uint8)
+
+    # Crossing number over the 8-neighborhood: 1=end-point, 3=bifurcation.
+    p=np.pad(skel,1)
+    neighbors=[p[0:-2,1:-1],p[0:-2,2:],p[1:-1,2:],p[2:,2:],
+               p[2:,1:-1],p[2:,0:-2],p[1:-1,0:-2],p[0:-2,0:-2]]
+    transitions=np.zeros_like(skel,dtype=np.uint8)
+    for k in range(8):
+        transitions += np.abs(neighbors[k].astype(np.int8)-neighbors[(k+1)%8].astype(np.int8)).astype(np.uint8)
+    cn=transitions//2
+
+    theta,coherence=orientation_field(enhanced,block=12)
+    valid=foreground & (coherence>0.10)
+    candidate=(skel>0) & ((cn==1)|(cn==3)) & valid
+    candidate[:7,:]=False; candidate[-7:,:]=False; candidate[:,:7]=False; candidate[:,-7:]=False
+    ys,xs=np.where(candidate)
+
+    feat_parts=[]
+    for level in levels:
+        hist=np.zeros((level,level,2,orientation_bins),dtype=np.float32)
+        if len(xs):
+            quality=(coherence[ys,xs]*local_std[ys,xs]).astype(np.float32)
+            # Avoid a dense cluster of crossing-number artifacts: keep high-quality
+            # points, greedily suppressing candidates in a small neighborhood.
+            order=np.argsort(-quality,kind="stable")
+            if len(order)>5000:
+                order=order[:5000]
+            occupied=np.zeros((h,w),dtype=np.uint8)
+            kept=[]
+            for idx in order:
+                y=int(ys[idx]); x=int(xs[idx])
+                if occupied[y,x]:
+                    continue
+                kept.append(idx)
+                cv2.circle(occupied,(x,y),4,1,-1)
+                if len(kept)>=max_points:
+                    break
+            if kept:
+                ky=ys[kept].astype(np.float32); kx=xs[kept].astype(np.float32)
+                kt=cn[ys[kept],xs[kept]]
+                ang=theta[ys[kept],xs[kept]].astype(np.float32)
+                # Remove the dominant ridge orientation to reduce global rotation effects.
+                weights=np.maximum(coherence[valid],1e-3)
+                thv=theta[valid]
+                c=float(np.sum(weights*np.cos(2.0*thv)))
+                ss=float(np.sum(weights*np.sin(2.0*thv)))
+                dominant=0.5*np.arctan2(ss,c)
+                rel=np.mod(ang-dominant,np.pi)
+                xb=np.clip((kx/float(w)*level).astype(int),0,level-1)
+                yb=np.clip((ky/float(h)*level).astype(int),0,level-1)
+                tb=(kt==3).astype(int)  # 0=end-point, 1=bifurcation
+                ob=np.clip((rel/np.pi*orientation_bins).astype(int),0,orientation_bins-1)
+                q=np.asarray([quality[i] for i in kept],np.float32)
+                q=q/(q.mean()+1e-6)
+                np.add.at(hist,(yb,xb,tb,ob),q)
+        v=hist.reshape(-1)
+        v=v/(np.linalg.norm(v)+1e-8)
+        feat_parts.append(v)
+    # Fixed-size vector: (1^2 + 2^2 + 4^2) * 2 types * 8 orientations = 336 values.
+    return np.concatenate(feat_parts).astype(np.float32)
+
+def fingercode_like(gray,n_rings=5,n_sectors=16,ring_width=20):
+    import cv2
+    g=gray.astype(np.float32)
+    if max(g.shape)>400:
+        sc=400/max(g.shape); g=cv2.resize(g,(int(g.shape[1]*sc),int(g.shape[0]*sc)))
+    enhanced,mask,_,_=fp_enhance(g.astype(np.uint8)); ys,xs=np.where(mask>0)
+    cy,cx=(ys.mean(),xs.mean()) if len(ys) else (g.shape[0]/2,g.shape[1]/2)
+    yy,xx=np.mgrid[0:g.shape[0],0:g.shape[1]]; radius=np.hypot(yy-cy,xx-cx)
+    angle=(np.arctan2(yy-cy,xx-cx)+np.pi)/(2*np.pi)*n_sectors
+    gn=(g-g.mean())/(g.std()+1e-6); feats=[]
+    for k in range(8):
+        kernel=cv2.getGaborKernel((17,17),4.,np.pi*k/8,9.,1.,0,ktype=cv2.CV_32F)
+        resp=cv2.filter2D(gn,cv2.CV_32F,kernel-kernel.mean())
+        for ring in range(n_rings):
+            rm=(radius>=12+ring*ring_width)&(radius<12+(ring+1)*ring_width)
+            for sector in range(n_sectors):
+                vals=resp[rm&(angle.astype(int)==sector)]
+                feats.append(float(np.mean(np.abs(vals-vals.mean()))) if len(vals)>10 else 0.)
+    return np.asarray(feats,np.float32)
+
+def chi2_pairs(F,I,J,chunk=20000):
+    out=np.empty(len(I),np.float32)
+    for s in range(0,len(I),chunk):
+        a=np.asarray(F[I[s:s+chunk]],np.float32); b=np.asarray(F[J[s:s+chunk]],np.float32)
+        out[s:s+chunk]=-np.sum((a-b)**2/(a+b+1e-10),axis=1)
+    return out
+
+def cosine_pairs(F,I,J,chunk=50000):
+    out=np.empty(len(I),np.float32)
+    for s in range(0,len(I),chunk):
+        a=np.asarray(F[I[s:s+chunk]],np.float32); b=np.asarray(F[J[s:s+chunk]],np.float32)
+        out[s:s+chunk]=np.sum(a*b,axis=1)/(np.linalg.norm(a,axis=1)*np.linalg.norm(b,axis=1)+1e-10)
+    return out
+
+def compcode_pairs(F,I,J,max_shift=2,chunk=2000):
+    out=np.empty(len(I),np.float32); n=F.shape[1]
+    for s in range(0,len(I),chunk):
+        A=F[I[s:s+chunk]].astype(np.int16); B=F[J[s:s+chunk]].astype(np.int16); best=np.full(len(A),np.inf)
+        for dy in range(-max_shift,max_shift+1):
+            for dx in range(-max_shift,max_shift+1):
+                a=A[:,max(0,dy):n+min(0,dy),max(0,dx):n+min(0,dx)]
+                b=B[:,max(0,-dy):n+min(0,-dy),max(0,-dx):n+min(0,-dx)]
+                d=np.abs(a-b); d=np.minimum(d,6-d); best=np.minimum(best,d.mean(axis=(1,2)))
+        out[s:s+chunk]=-best/3.
+    return out
+
+def hamming_shift_pairs(F,I,J,max_shift=2,chunk=2000):
+    out=np.empty(len(I),np.float32); h,w=F.shape[2],F.shape[3]
+    for s in range(0,len(I),chunk):
+        A,B=F[I[s:s+chunk]],F[J[s:s+chunk]]; best=np.full(len(A),np.inf)
+        for dy in range(-max_shift,max_shift+1):
+            for dx in range(-max_shift,max_shift+1):
+                a=A[:,:,max(0,dy):h+min(0,dy),max(0,dx):w+min(0,dx)]
+                b=B[:,:,max(0,-dy):h+min(0,-dy),max(0,-dx):w+min(0,-dx)]
+                best=np.minimum(best,(a!=b).mean(axis=(1,2,3)))
+        out[s:s+chunk]=-best
+    return out
+
+def minutiae_pairs(features,I,J):
+    # Fixed-length CN minutiae descriptors are compared with cosine similarity.
+    return cosine_pairs(features,I,J)
+
+# =============================================================================
+# 10) YONTEM LISTESI / FEATURE CACHE
+# =============================================================================
+def methods_for_modality(modality):
+    methods = [
+        ("LBP-u2 (8,1)", "G1 handcrafted", "lbp"),
+        ("MS-LBP (8,1)+(16,2)", "G1 handcrafted", "mslbp"),
+        ("HOG", "G1 handcrafted", "hog"),
+        ("Gabor texture", "G1 handcrafted", "gabor"),
+        ("LPQ", "G1 handcrafted", "lpq"),
+    ]
+    if modality == "face":
+        methods += [("FaceNet VGGFace2", "G2 modality-specific", "facenet"),
+                    ("FaceNet CASIA-WebFace", "G2 modality-specific", "facenet")]
+    elif modality == "finger":
+        methods += [("FingerCode-like", "G2 modality-specific", "fingercode"),
+                    ("Minutiae (CN-based)", "G2 modality-specific", "minutiae")]
+    elif modality == "palm":
+        methods += [("CompCode-variant", "G2 modality-specific", "compcode"),
+                    ("Ordinal-like code", "G2 modality-specific", "ordinal")]
+    else:
+        raise ValueError(f"Desteklenmeyen modalite (yalniz Face/Fingerprint/Palm): {modality}")
+    methods += [(name, "G3 pretrained deep", "deep") for name in ZS_MODELS]
+    methods += [(name, "G4 fine-tuned deep", "finetune") for name, _, _ in FT_MODELS]
+    return methods
+
+def feature_cache_path(dataset,method):
+    safe=re.sub(r"[^A-Za-z0-9]+","_",dataset+"__"+method).strip("_")
+    return OUTPUT_DIR/"cache"/"features"/(safe+".npz")
+
+def load_feature_cache(path,requested_paths,requested_signatures):
+    path=Path(path)
+    if not path.exists(): return None
+    try:
+        with np.load(path,allow_pickle=True) as d:
+            if int(d["cache_version"].item())!=CACHE_VERSION: return None
+            if list(d["paths"].astype(str))!=list(requested_paths): return None
+            if list(d["signatures"].astype(str))!=list(requested_signatures): return None
+            return d["features"].copy(),float(d["extraction_ms_per_image"].item())
+    except Exception as exc:
+        log("[CACHE UYARISI]",path,exc); return None
+
+def save_feature_cache(path,paths,signatures,features,ms):
+    path=Path(path); path.parent.mkdir(parents=True,exist_ok=True)
+    arr=np.asarray(features,dtype=object) if isinstance(features,list) else np.asarray(features)
+    np.savez(path,paths=np.asarray(paths,dtype=str),signatures=np.asarray(signatures,dtype=str),
+             cache_version=np.asarray(CACHE_VERSION),extraction_ms_per_image=np.asarray(float(ms)),features=arr)
+
+def compute_handcrafted_all(method,df,modality):
+    results=[]
+    if method=="Minutiae (CN-based)":
+        size=CFG["MINUTIAE_INPUT_SIZE"]
+    else:
+        size=CFG["FINGER_HC_SIZE"] if modality=="finger" else CFG["HC_SIZE"]
+    for i,path in enumerate(df.path.astype(str)):
+        gray=load_gray_for_method(path,modality,size)
+        if method=="LBP-u2 (8,1)": f=lbp_feature(gray)
+        elif method=="MS-LBP (8,1)+(16,2)": f=lbp_feature(gray,scales=((8,1),(16,2)))
+        elif method=="HOG": f=hog_feature(gray)
+        elif method=="Gabor texture": f=gabor_feature(gray)
+        elif method=="LPQ": f=lpq_feature(gray)
+        elif method=="FingerCode-like": f=fingercode_like(gray)
+        elif method=="Minutiae (CN-based)": f=minutiae_extract(gray)
+        elif method=="CompCode-variant": f=compcode_feature(gray)
+        elif method=="Ordinal-like code": f=ordinal_feature(gray)
+        else: raise ValueError(method)
+        results.append(f)
+        if (i+1)%1000==0: log(f"    {method}: {i+1}/{len(df)} goruntu")
+    return np.stack(results).astype(np.float32)
+
+def score_pairs(method,F,I,J):
+    if method in ("LBP-u2 (8,1)","MS-LBP (8,1)+(16,2)","LPQ"):
+        return chi2_pairs(F,I,J)
+    if method=="CompCode-variant": return compcode_pairs(F,I,J)
+    if method=="Ordinal-like code": return hamming_shift_pairs(F,I,J)
+    if method=="Minutiae (CN-based)": return cosine_pairs(F,I,J)
+    return cosine_pairs(F,I,J)
+
+def is_handcrafted_binary(method):
+    return method in ("Ordinal-like code", "CompCode-variant")
+
+# =============================================================================
+# 11) DEEP MODEL / EMBEDDING
+# =============================================================================
+class ImagePathDataset:
+    def __new__(cls,paths,labels=None,modality="gray",size=224,mean=None,std=None):
+        import torch
+        from torch.utils.data import Dataset
+        class _DS(Dataset):
+            def __init__(self):
+                self.paths=list(paths); self.labels=labels; self.modality=modality; self.size=size
+                self.mean=np.asarray(mean if mean is not None else (.485,.456,.406),np.float32)
+                self.std=np.asarray(std if std is not None else (.229,.224,.225),np.float32)
+            def __len__(self): return len(self.paths)
+            def __getitem__(self,idx):
+                rgb=load_rgb_for_model(self.paths[idx],self.modality,self.size)
+                x=rgb.astype(np.float32)/255.; x=(x-self.mean[None,None,:])/(self.std[None,None,:])
+                tensor=torch.from_numpy(x.transpose(2,0,1).copy()).float()
+                if self.labels is None: return tensor
+                return tensor,int(self.labels[idx])
+        return _DS()
+
+class DeepEmbedder:
+    def __init__(self,model,size,mean,std,device):
+        self.model=model.to(device).eval(); self.size=size; self.mean=mean; self.std=std; self.device=device
+    def embed_paths(self,paths,modality,batch_size=64):
+        import torch
+        from torch.utils.data import DataLoader
+        ds=ImagePathDataset(paths,None,modality,self.size,self.mean,self.std)
+        dl=DataLoader(ds,batch_size=batch_size,shuffle=False,num_workers=CFG["NUM_WORKERS"],
+                      pin_memory=(self.device.type=="cuda"))
+        out=[]; self.model.eval()
+        with torch.no_grad():
+            for xb in dl:
+                xb=xb.to(self.device,non_blocking=True)
+                with torch.autocast(device_type=self.device.type,enabled=self.device.type=="cuda"):
+                    z=self.model(xb)
+                z=torch.nn.functional.normalize(z.float(),dim=1)
+                out.append(z.cpu().numpy())
+        return np.concatenate(out).astype(np.float32)
+
+def create_timm_model(model_name,pretrained=True):
+    import timm
+    model=timm.create_model(model_name,pretrained=pretrained,num_classes=0)
+    cfg=timm.data.resolve_model_data_config(model)
+    size=int(cfg["input_size"][-1]); mean=tuple(cfg["mean"]); std=tuple(cfg["std"])
+    return model,size,mean,std
+
+def facenet_embedder(model_name):
+    import torch
+    from facenet_pytorch import InceptionResnetV1
+    weights="vggface2" if "VGGFace2" in model_name else "casia-webface"
+    model=InceptionResnetV1(pretrained=weights,classify=False)
+    return DeepEmbedder(model,160,(.5,.5,.5),(.5,.5,.5),get_device())
+
+class ArcMarginHead:
+    def __new__(cls,in_features,num_classes,scale=32.,margin=.35):
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        class _Head(nn.Module):
+            def __init__(self):
+                super().__init__(); self.weight=nn.Parameter(torch.randn(num_classes,in_features)*.01)
+            def forward(self,embeddings,labels):
+                cos=F.linear(F.normalize(embeddings),F.normalize(self.weight)).clamp(-1+1e-7,1-1e-7)
+                sin=torch.sqrt(torch.clamp(1.-cos*cos,min=1e-7))
+                phi=cos*math.cos(margin)-sin*math.sin(margin)
+                onehot=F.one_hot(labels,num_classes=num_classes).float()
+                logits=scale*(onehot*phi+(1.-onehot)*cos)
+                return F.cross_entropy(logits,labels)
+        return _Head()
+
+def finetune_model(train_df,modality,model_name,seed):
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader
+    seed_everything(seed); device=get_device()
+    backbone,size,mean,std=create_timm_model(model_name,CFG["PRETRAINED"])
+    feature_dim=int(backbone.num_features)
+    labels=train_df.identity.astype(str).tolist(); classes=sorted(set(labels)); cmap={x:i for i,x in enumerate(classes)}
+    y=np.asarray([cmap[x] for x in labels],np.int64)
+    if len(classes)<2: raise ValueError("ArcFace egitimi icin en az iki train kimligi gerekli")
+    projection=nn.Sequential(nn.Linear(feature_dim,CFG["FT_EMB_DIM"]),nn.BatchNorm1d(CFG["FT_EMB_DIM"]))
+    head=ArcMarginHead(CFG["FT_EMB_DIM"],len(classes))
+    backbone.to(device); projection.to(device); head.to(device)
+    ds=ImagePathDataset(train_df.path.tolist(),y,modality,size,mean,std)
+    bs=min(CFG["FT_BATCH_SIZE"],max(2,len(ds)//2))
+    loader=DataLoader(ds,batch_size=bs,shuffle=True,num_workers=CFG["NUM_WORKERS"],
+                      pin_memory=device.type=="cuda",drop_last=True)
+    if len(loader)==0: raise ValueError("Fine-tuning batch olusturulamadi")
+    optimizer=torch.optim.AdamW([
+        {"params":backbone.parameters(),"lr":CFG["FT_LR"]*.3},
+        {"params":list(projection.parameters())+list(head.parameters()),"lr":CFG["FT_LR"]}],weight_decay=5e-4)
+    total_steps=CFG["FT_EPOCHS"]*len(loader)
+    scheduler=torch.optim.lr_scheduler.OneCycleLR(optimizer,max_lr=[CFG["FT_LR"]*.3,CFG["FT_LR"]],
+                                                   total_steps=total_steps,pct_start=.1)
+    try:
+        scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+    except Exception:
+        scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda"))
+    t0=time.time()
+    for epoch in range(CFG["FT_EPOCHS"]):
+        backbone.train(); projection.train(); head.train(); total=0.; seen=0
+        for xb,yb in loader:
+            xb=xb.to(device,non_blocking=True); yb=yb.to(device,non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=device.type,enabled=device.type=="cuda"):
+                z=projection(backbone(xb)); loss=head(z.float(),yb)
+            scaler.scale(loss).backward()
+            old_scale = scaler.get_scale() if device.type == "cuda" else 1.0
+            scaler.step(optimizer)
+            scaler.update()
+            new_scale = scaler.get_scale() if device.type == "cuda" else old_scale
+            # GradScaler scale decrease means optimizer.step was skipped due to overflow.
+            if device.type != "cuda" or new_scale >= old_scale:
+                scheduler.step()
+            total += float(loss.item()) * len(yb)
+            seen += len(yb)
+        log(f"    ArcFace {model_name}: epoch {epoch+1}/{CFG['FT_EPOCHS']} loss={total/max(1,seen):.4f} elapsed={time.time()-t0:.0f}s")
+    class Wrapper(nn.Module):
+        def __init__(self,b,p): super().__init__(); self.backbone=b; self.projection=p
+        def forward(self,x): return self.projection(self.backbone(x))
+    wrapper=Wrapper(backbone,projection).to(device).eval()
+    return DeepEmbedder(wrapper,size,mean,std,device)
+
+# =============================================================================
+# 12) RANK-1 / DEGERLENDIRME
+# =============================================================================
+def gallery_probe_split(ids,seed):
+    rng=np.random.RandomState(seed+7919); by=defaultdict(list)
+    for i,ident in enumerate(ids): by[str(ident)].append(i)
+    gal,probe=[],[]
+    for ident,inds in by.items():
+        if len(inds)<2: continue
+        inds=list(inds); rng.shuffle(inds); gal.append(inds[0]); probe.extend(inds[1:])
+    return np.asarray(gal,int),np.asarray(probe,int)
+
+def rank1_score(method,F,ids,seed):
+    gal,probe=gallery_probe_split(ids,seed)
+    if len(gal)==0 or len(probe)==0: return np.nan
+    custom_pairwise = method in ("LBP-u2 (8,1)","MS-LBP (8,1)+(16,2)","LPQ",
+                                 "CompCode-variant","Ordinal-like code")
+    ncomp = len(gal)*len(probe)
+    limit = CFG["MAX_HANDCRAFTED_RANK1_COMPARISONS"] if custom_pairwise else CFG["MAX_RANK1_COMPARISONS"]
+    if ncomp > limit: return np.nan
+    ids=np.asarray(ids,dtype=object)
+    if not custom_pairwise:
+        G=F[gal]/(np.linalg.norm(F[gal],axis=1,keepdims=True)+1e-10)
+        P=F[probe]/(np.linalg.norm(F[probe],axis=1,keepdims=True)+1e-10)
+        sim=P@G.T
+    else:
+        I=np.repeat(probe,len(gal)); J=np.tile(gal,len(probe))
+        sim=score_pairs(method,F,I,J).reshape(len(probe),len(gal))
+    pred=ids[gal[np.argmax(sim,axis=1)]]
+    return 100.*float(np.mean(pred==ids[probe]))
+
+def _safe_token(value):
+    return re.sub(r"[^A-Za-z0-9]+", "_", str(value)).strip("_")[:100]
+
+
+def save_raw_pair_scores(dataset_name, method, seed, modality, subject_universe, payload):
+    if (not SAVE_RAW_PAIR_SCORES) or (method not in CLUSTER_BOOTSTRAP_METHODS):
+        return ""
+    RAW_SCORE_DIR.mkdir(parents=True, exist_ok=True)
+    name = f"{_safe_token(dataset_name)}__{_safe_token(method)}__seed{int(seed)}.npz"
+    final_path = RAW_SCORE_DIR / name
+    tmp_path = RAW_SCORE_DIR / (name + ".tmp")
+    arrays = {
+        "dataset": np.asarray(str(dataset_name)),
+        "method": np.asarray(str(method)),
+        "modality": np.asarray(str(modality)),
+        "seed": np.asarray(int(seed), dtype=np.int32),
+        "subject_universe": np.asarray(sorted(set(map(str, subject_universe))), dtype=str),
+    }
+    arrays.update(payload)
+    with open(tmp_path, "wb") as f:
+        np.savez_compressed(f, **arrays)
+    os.replace(tmp_path, final_path)
+    return str(final_path)
+
+
+def evaluate_method_for_seed(method, group, kind, modality, all_features, tr, va, te,
+                             row_index, seed, ft_embedder=None,
+                             feature_ms_per_image=np.nan, fine_tuning_seconds=np.nan,
+                             dataset_name=""):
+    if kind == "finetune":
+        t = time.time()
+        F_val = ft_embedder.embed_paths(va.path.tolist(), modality, CFG["BATCH_SIZE"])
+        F_test = ft_embedder.embed_paths(te.path.tolist(), modality, CFG["BATCH_SIZE"])
+        feature_ms_per_image = 1000.0 * (time.time() - t) / max(1, len(va) + len(te))
+        F_for_rank1 = F_test
+    else:
+        tr_idx = np.asarray([row_index[p] for p in tr.path], int)
+        va_idx = np.asarray([row_index[p] for p in va.path], int)
+        te_idx = np.asarray([row_index[p] for p in te.path], int)
+        F_train = all_features[tr_idx]
+        F_val = all_features[va_idx]
+        F_test = all_features[te_idx]
+        if method in ("HOG", "Gabor texture", "FingerCode-like"):
+            from sklearn.preprocessing import StandardScaler
+            scaler = StandardScaler()
+            F_train = scaler.fit_transform(np.asarray(F_train, np.float32)).astype(np.float32)
+            F_val = scaler.transform(np.asarray(F_val, np.float32)).astype(np.float32)
+            F_test = scaler.transform(np.asarray(F_test, np.float32)).astype(np.float32)
+        F_for_rank1 = F_test
+
+    rows = []
+    raw_payload = {}
+    all_subjects = np.unique(np.concatenate([
+        tr.subject.astype(str).to_numpy(), va.subject.astype(str).to_numpy(), te.subject.astype(str).to_numpy()
+    ]))
+    for protocol in ("different_identity", "different_subject"):
+        Iva, Jva, yva = make_pairs(va.identity.values, va.subject.values, seed + 1, protocol)
+        Ite, Jte, yte = make_pairs(te.identity.values, te.subject.values, seed + 2, protocol)
+        sval = score_pairs(method, F_val, Iva, Jva)
+        stest = score_pairs(method, F_test, Ite, Jte)
+        metrics = metric_bundle(yte, stest, yva, sval)
+        rank1 = rank1_score(method, F_for_rank1, te.identity.values, seed)
+        gal, probe = gallery_probe_split(te.identity.values, seed)
+        rank1_comparisons = int(len(gal) * len(probe))
+        custom_pairwise = method in ("LBP-u2 (8,1)", "MS-LBP (8,1)+(16,2)", "LPQ",
+                                     "CompCode-variant", "Ordinal-like code")
+        rank1_limit = CFG["MAX_HANDCRAFTED_RANK1_COMPARISONS"] if custom_pairwise else CFG["MAX_RANK1_COMPARISONS"]
+        rank1_note = "" if np.isfinite(rank1) else (
+            f"Not computed: {rank1_comparisons} comparisons exceeds limit {rank1_limit}"
+            if rank1_comparisons > rank1_limit else "Not computed: insufficient gallery/probe samples")
+
+        # Store raw paired trial scores and both endpoint subject IDs for cluster bootstrap.
+        for split_name, split_df, ii, jj, yy, ss in (
+            ("val", va, Iva, Jva, yva, sval),
+            ("test", te, Ite, Jte, yte, stest),
+        ):
+            prefix = f"{protocol}__{split_name}__"
+            raw_payload[prefix + "y"] = np.asarray(yy, dtype=np.int8)
+            raw_payload[prefix + "score"] = np.asarray(ss, dtype=np.float32)
+            raw_payload[prefix + "subject_i"] = split_df.subject.astype(str).to_numpy()[ii].astype(str)
+            raw_payload[prefix + "subject_j"] = split_df.subject.astype(str).to_numpy()[jj].astype(str)
+            raw_payload[prefix + "identity_i"] = split_df.identity.astype(str).to_numpy()[ii].astype(str)
+            raw_payload[prefix + "identity_j"] = split_df.identity.astype(str).to_numpy()[jj].astype(str)
+            raw_payload[prefix + "index_i"] = np.asarray(ii, dtype=np.int32)
+            raw_payload[prefix + "index_j"] = np.asarray(jj, dtype=np.int32)
+
+        metrics.update({
+            "dataset": dataset_name,
+            "modality": modality,
+            "protocol": protocol,
+            "group": group,
+            "method": method,
+            "seed": int(seed),
+            "Rank1_comparisons": rank1_comparisons,
+            "Rank1_note": rank1_note,
+            "train_subjects": int(tr.subject.nunique()),
+            "validation_subjects": int(va.subject.nunique()),
+            "test_subjects": int(te.subject.nunique()),
+            "train_images": len(tr),
+            "validation_images": len(va),
+            "test_images": len(te),
+            "train_test_subject_overlap": len(set(tr.subject) & set(te.subject)),
+            "Rank1_pct": rank1,
+            "feature_extraction_ms_per_image": feature_ms_per_image,
+            "fine_tuning_seconds": fine_tuning_seconds,
+            "genuine_validation": int(yva.sum()),
+            "impostor_validation": int((1-yva).sum()),
+            "genuine_test": int(yte.sum()),
+            "impostor_test": int((1-yte).sum()),
+            "pipeline_version": "three_modality_aspect_preserving_v3_raw_pair_scores",
+        })
+        rows.append(metrics)
+
+    raw_file = save_raw_pair_scores(dataset_name, method, seed, modality, all_subjects, raw_payload)
+    for row in rows:
+        row["raw_score_file"] = raw_file
+        row["raw_scores_saved"] = bool(raw_file)
+    return rows
+
+# =============================================================================
+# 13) OZET / EXCEL / CSV / OTURUM DURUMU
+# =============================================================================
+def mean_std_summary(results):
+    if results is None or results.empty: return pd.DataFrame()
+    metrics=[c for c in results.columns if c.endswith("_pct") or c in ("AUC","d_prime","feature_extraction_ms_per_image","fine_tuning_seconds")]
+    keys=[c for c in ("dataset","modality","protocol","group","method") if c in results.columns]
+    if not metrics or not keys: return pd.DataFrame()
+    agg=results.groupby(keys)[metrics].agg(["mean","std"]).reset_index()
+    agg.columns=[c[0] if isinstance(c,tuple) and c[1]=="" else (f"{c[0]}_{c[1]}" if isinstance(c,tuple) else c) for c in agg.columns]
+    return agg
+
+def atomic_csv(frame,path):
+    path=Path(path); path.parent.mkdir(parents=True,exist_ok=True); tmp=path.with_suffix(path.suffix+".tmp")
+    frame.to_csv(tmp,index=False); os.replace(tmp,path)
+
+def save_excel(path,sheets):
+    from openpyxl.styles import Font,PatternFill,Alignment
+    path=Path(path); path.parent.mkdir(parents=True,exist_ok=True); tmp=path.with_name(path.stem+".tmp.xlsx")
+    with pd.ExcelWriter(tmp,engine="openpyxl") as writer:
+        for name,df in sheets.items():
+            if df is None or df.empty: df=pd.DataFrame({"info":["No records yet"]})
+            df.to_excel(writer,sheet_name=str(name)[:31],index=False)
+    from openpyxl import load_workbook
+    wb=load_workbook(tmp)
+    for ws in wb.worksheets:
+        ws.freeze_panes="A2"; ws.auto_filter.ref=ws.dimensions
+        for c in ws[1]:
+            c.font=Font(bold=True,color="FFFFFF"); c.fill=PatternFill("solid",fgColor="1F4E78"); c.alignment=Alignment(wrap_text=True)
+        for col in ws.columns:
+            letter=col[0].column_letter
+            width=max((len(str(c.value)) if c.value is not None else 0) for c in list(col)[:250])+2
+            ws.column_dimensions[letter].width=min(max(width,11),48)
+    wb.save(tmp); os.replace(tmp,path)
+
+def _task_key(task): return (str(task["dataset"]),str(task["method"]),int(task["seed"]))
+
+def write_progress(results,status,split_audit,audit,manifest,current_task=None):
+    atomic_csv(results,OUTPUT_DIR/"seed_results.csv")
+    atomic_csv(status,OUTPUT_DIR/"task_status.csv")
+    atomic_csv(split_audit,OUTPUT_DIR/"split_audit.csv")
+    atomic_csv(audit,OUTPUT_DIR/"dataset_audit.csv")
+    if manifest is not None and not manifest.empty:
+        # Manifest buyuk olabilir; csv cikti olarak tutulur.
+        atomic_csv(manifest,OUTPUT_DIR/"manifest.csv")
+    summary=mean_std_summary(results)
+    if not summary.empty and "EER_pct_mean" in summary.columns:
+        best=summary.sort_values("EER_pct_mean",na_position="last").groupby(["dataset","protocol"],as_index=False).first()
+    else: best=pd.DataFrame()
+    save_excel(OUTPUT_DIR/"MAKALE1_PROGRESS.xlsx",{
+        "All_Seed_Results":results,"Summary_Mean_Std":summary,"Best_Per_Dataset":best,
+        "Task_Status":status,"Dataset_Audit":audit,"Split_Audit":split_audit,
+        "Method_Implementation_Notes":METHOD_NOTES,
+        "Run_Settings":pd.DataFrame([{"setting":k,"value":str(v)} for k,v in CFG.items()]),
+    })
+    if current_task is not None and not results.empty:
+        part=results[(results.dataset.astype(str)==current_task["dataset"])&(results.method.astype(str)==current_task["method"])].copy()
+        tag=re.sub(r"[^A-Za-z0-9]+","_",current_task["dataset"]+"__"+current_task["method"]).strip("_")[:100]
+        if not part.empty:
+            save_excel(OUTPUT_DIR/"per_method"/(tag+".xlsx"),{"Seed_Results":part,"Summary_Mean_Std":mean_std_summary(part)})
+
+def write_next_run(task_list,next_index,last_completed=None,stop_reason="",done_this_session=0):
+    nxt=task_list[next_index] if next_index<len(task_list) else None
+    lines=["MAKALE 1 - OTURUM OZETI",f"Tarih: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+           f"Bu oturumda tamamlanan gorev: {done_this_session}",
+           "Onemli: Minutiae (CN-based), crossing-number uzamsal/yonelim descriptor varyantidir; klasik bir ISO matcher olarak sunulmamali.",
+           "Onemli: Face disindaki goruntuler kareye esnetilmez; en-boy orani korunup padding uygulanir."]
+    if last_completed:
+        lines.append(f"Son tamamlanan: {last_completed['dataset']} | {last_completed['method']} | seed={last_completed['seed']}")
+    if stop_reason: lines.append(f"Durma nedeni: {stop_reason}")
+    if nxt:
+        lines += ["","SONRAKI OTURUMDA KODA GIRILECEK DEGERLER:",
+                  f'START_DATASET = {nxt["dataset"]!r}',f'START_METHOD = {nxt["method"]!r}',f'START_SEED = {int(nxt["seed"])}',
+                  "","Yeni Kaggle oturumunda yalnizca yukaridaki uc START_* degerini degistirin.",
+                  "Onceki oturumdan checkpoint/cache yuklemeyin."]
+    else:
+        lines += ["","BUTUN GOREVLER TAMAMLANDI."]
+    lines += ["",f"Excel: {OUTPUT_DIR/'MAKALE1_THREE_MODALITY_FINAL.xlsx'}",f"CSV: {OUTPUT_DIR/'seed_results.csv'}",
+              f"Task status: {OUTPUT_DIR/'task_status.csv'}",f"Pair score archive: {OUTPUT_DIR/'PAIR_SCORE_ARCHIVE.zip'}",
+              f"Per-method Excel: {OUTPUT_DIR/'per_method'}"]
+    txt="\n".join(lines)+"\n"
+    (OUTPUT_DIR/"NEXT_RUN.txt").write_text(txt,encoding="utf-8")
+    (OUTPUT_DIR/"SESSION_SUMMARY.txt").write_text(txt,encoding="utf-8")
+    print("\n"+"="*76,flush=True)
+    print(txt,flush=True)
+    print("="*76,flush=True)
+
+# =============================================================================
+# 14) GOREV PLANI VE CALISTIRMA
+# =============================================================================
+def _load_one_result_file(path):
+    path = Path(path)
+    if not path.exists():
+        log("[ONCEKI SONUC DOSYASI BULUNAMADI]", path)
+        return pd.DataFrame()
+    try:
+        if path.suffix.lower() == ".csv":
+            return pd.read_csv(path)
+        if path.suffix.lower() in (".xlsx", ".xls"):
+            xls = pd.ExcelFile(path)
+            preferred = ["All_Seed_Results", "2_Seed_results", "Seed_Results", "seed_results"]
+            for sheet in preferred:
+                if sheet in xls.sheet_names:
+                    return pd.read_excel(path, sheet_name=sheet)
+            # Older workbooks sometimes use a numbered seed-results tab.
+            candidate = next((x for x in xls.sheet_names if "seed" in x.lower() and "summary" not in x.lower()), None)
+            if candidate:
+                return pd.read_excel(path, sheet_name=candidate)
+            raise ValueError(f"Ham seed sonucu sayfasi bulunamadi. Sayfalar: {xls.sheet_names}")
+    except Exception as exc:
+        log("[ONCEKI SONUC OKUMA HATASI]", path, exc)
+    return pd.DataFrame()
+
+
+def _load_prior_results():
+    frames = []
+    for path in PRIOR_RESULT_FILES:
+        frame = _load_one_result_file(path)
+        if not frame.empty:
+            frames.append(frame)
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True, sort=False)
+    required = {"dataset", "method", "seed", "protocol"}
+    if not required.issubset(out.columns):
+        log("[ONCEKI SONUC] Dosyada All_Seed_Results/seed_results yapisi bulunamadi.")
+        return pd.DataFrame()
+    if "dataset" in out.columns:
+        out = out[~out.dataset.astype(str).str.contains("iris", case=False, na=False)].copy()
+        dataset_aliases = {
+            "CASIA-Face": "CASIA-FaceV5",
+            "CASIA-Finger": "CASIA-FingerprintV5",
+            "CASIA-Fingerprint": "CASIA-FingerprintV5",
+        }
+        out["dataset"] = out.dataset.astype(str).replace(dataset_aliases)
+    keys = [c for c in ("dataset", "method", "seed", "protocol") if c in out.columns]
+    if len(keys) == 4:
+        out = out.drop_duplicates(keys, keep="last")
+    return out.reset_index(drop=True)
+
+
+def _load_prior_pair_archives():
+    import zipfile
+    RAW_SCORE_DIR.mkdir(parents=True, exist_ok=True)
+    for zpath in PRIOR_PAIR_SCORE_ZIPS:
+        zpath = Path(zpath)
+        if not zpath.exists():
+            log("[PAIR ZIP BULUNAMADI]", zpath)
+            continue
+        try:
+            with zipfile.ZipFile(zpath, "r") as zf:
+                for member in zf.namelist():
+                    if not member.lower().endswith(".npz"):
+                        continue
+                    # Extract only basename .npz files; prevents path traversal.
+                    dest = RAW_SCORE_DIR / Path(member).name
+                    with zf.open(member) as src, open(dest, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+            log("Pair score arsivi yuklendi:", zpath)
+        except Exception as exc:
+            log("[PAIR ZIP OKUMA HATASI]", zpath, exc)
+
+
+def _has_completed_rows(results, dataset, method, seed):
+    if results.empty:
+        return False
+    q = results[(results.dataset.astype(str) == str(dataset)) &
+                (results.method.astype(str) == str(method)) &
+                (pd.to_numeric(results.seed, errors="coerce") == int(seed))]
+    return {"different_identity", "different_subject"}.issubset(set(q.protocol.astype(str)))
+
+
+def _raw_pair_path(dataset, method, seed):
+    name = f"{_safe_token(dataset)}__{_safe_token(method)}__seed{int(seed)}.npz"
+    return RAW_SCORE_DIR / name
+
+
+def write_pair_score_archive():
+    import zipfile
+    archive = OUTPUT_DIR / "PAIR_SCORE_ARCHIVE.zip"
+    tmp = OUTPUT_DIR / "PAIR_SCORE_ARCHIVE.tmp.zip"
+    RAW_SCORE_DIR.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zf:
+        for file in sorted(RAW_SCORE_DIR.glob("*.npz")):
+            zf.write(file, arcname=file.name)
+    os.replace(tmp, archive)
+    return archive
+
+
+def holm_adjust(p_values):
+    p = np.asarray(p_values, dtype=float)
+    out = np.full(len(p), np.nan, dtype=float)
+    valid = np.where(np.isfinite(p))[0]
+    if len(valid) == 0:
+        return out
+    order = valid[np.argsort(p[valid])]
+    m = len(order)
+    running = 0.0
+    for rank, idx in enumerate(order):
+        adj = min(1.0, (m-rank) * p[idx])
+        running = max(running, adj)
+        out[idx] = running
+    return out
+
+
+def paired_seed_tests(results):
+    """Seed-level paired tests are exploratory because five split seeds overlap by subject."""
+    from scipy.stats import ttest_rel, wilcoxon
+    if results is None or results.empty:
+        return pd.DataFrame()
+    metrics = ["EER_pct", "AUC", "Rank1_pct", "TAR_at_FAR_0.01_pct"]
+    records = []
+    for (dataset, protocol), sub in results.groupby(["dataset", "protocol"]):
+        methods = sorted(sub.method.dropna().astype(str).unique())
+        for metric in metrics:
+            if metric not in sub.columns:
+                continue
+            wide = sub.pivot_table(index="seed", columns="method", values=metric, aggfunc="mean")
+            for ia in range(len(methods)):
+                for ib in range(ia+1, len(methods)):
+                    a, b = methods[ia], methods[ib]
+                    if a not in wide or b not in wide:
+                        continue
+                    xy = wide[[a,b]].dropna()
+                    n = len(xy)
+                    if n < 3:
+                        continue
+                    x = xy[a].to_numpy(dtype=float); y = xy[b].to_numpy(dtype=float)
+                    try:
+                        p_t = float(ttest_rel(x, y, nan_policy="omit").pvalue)
+                    except Exception:
+                        p_t = np.nan
+                    try:
+                        diff = x-y
+                        p_w = 1.0 if np.allclose(diff, 0) else float(wilcoxon(x, y, alternative="two-sided", method="exact" if n <= 20 else "approx").pvalue)
+                    except Exception:
+                        p_w = np.nan
+                    records.append({"dataset":dataset,"protocol":protocol,"metric":metric,
+                                    "method_A":a,"method_B":b,"n_common_seeds":n,
+                                    "mean_A":float(np.mean(x)),"mean_B":float(np.mean(y)),
+                                    "mean_difference_A_minus_B":float(np.mean(x-y)),
+                                    "paired_t_p":p_t,"wilcoxon_p":p_w,
+                                    "interpretation":"Exploratory seed-paired test; overlapping test subjects across seeds mean seeds are not independent."})
+    out = pd.DataFrame(records)
+    if out.empty:
+        return out
+    out["paired_t_p_holm"] = np.nan
+    out["wilcoxon_p_holm"] = np.nan
+    for _, idx in out.groupby(["dataset","protocol","metric"]).groups.items():
+        idx = list(idx)
+        out.loc[idx, "paired_t_p_holm"] = holm_adjust(out.loc[idx,"paired_t_p"].to_numpy())
+        out.loc[idx, "wilcoxon_p_holm"] = holm_adjust(out.loc[idx,"wilcoxon_p"].to_numpy())
+    return out
+
+
+def _prepare_cluster_split(y, scores, subject_i, subject_j, subject_to_idx):
+    y = np.asarray(y, dtype=np.int8)
+    scores = np.asarray(scores, dtype=np.float64)
+    si = np.asarray([subject_to_idx[str(x)] for x in subject_i], dtype=np.int32)
+    sj = np.asarray([subject_to_idx[str(x)] for x in subject_j], dtype=np.int32)
+    order = np.argsort(-scores, kind="mergesort")
+    sorted_scores = scores[order]
+    starts = np.r_[0, np.flatnonzero(sorted_scores[1:] != sorted_scores[:-1]) + 1]
+    group_scores = sorted_scores[starts]
+    sorted_group = np.repeat(np.arange(len(starts), dtype=np.int32), np.diff(np.r_[starts, len(scores)]))
+    group_id = np.empty(len(scores), dtype=np.int32)
+    group_id[order] = sorted_group
+    return {"y":y,"scores":scores,"si":si,"sj":sj,"group_id":group_id,
+            "group_scores":group_scores,"n_groups":len(group_scores)}
+
+
+def _pair_cluster_weights(prep, multiplicities):
+    wi = multiplicities[prep["si"]]
+    wj = multiplicities[prep["sj"]]
+    # Pair endpoints in the same person are one cluster, not two independent draws.
+    return np.where(prep["si"] == prep["sj"], wi, wi * wj).astype(np.float64)
+
+
+def _group_class_weights(prep, pair_weights, label):
+    mask = prep["y"] == int(label)
+    return np.bincount(prep["group_id"][mask], weights=pair_weights[mask], minlength=prep["n_groups"]).astype(np.float64)
+
+
+def _weighted_eer_auc(prep, pair_weights):
+    pos_g = _group_class_weights(prep, pair_weights, 1)
+    neg_g = _group_class_weights(prep, pair_weights, 0)
+    pos_total = pos_g.sum(); neg_total = neg_g.sum()
+    if pos_total <= 0 or neg_total <= 0:
+        return np.nan, np.nan, pos_g, neg_g
+    cum_pos = np.cumsum(pos_g); cum_neg = np.cumsum(neg_g)
+    fpr = np.r_[0.0, cum_neg / neg_total]
+    tpr = np.r_[0.0, cum_pos / pos_total]
+    diff = fpr + tpr - 1.0
+    cross = np.where(diff[1:] >= 0)[0]
+    if len(cross):
+        k = int(cross[0] + 1)
+        d0, d1 = diff[k-1], diff[k]
+        alpha = 0.0 if abs(d1-d0) < 1e-15 else float(np.clip(-d0/(d1-d0), 0, 1))
+        eer = float(fpr[k-1] + alpha*(fpr[k]-fpr[k-1]))
+    else:
+        k = int(np.argmin(np.abs(diff)))
+        eer = float((fpr[k] + (1.0-tpr[k]))/2.0)
+    # Weighted Mann-Whitney AUC with half credit for tied scores.
+    auc_num = np.sum(pos_g * (neg_total - cum_neg + 0.5*neg_g))
+    auc = float(auc_num / (pos_total * neg_total))
+    return eer, auc, pos_g, neg_g
+
+
+def _weighted_threshold_far(prep, pair_weights, far, min_trials):
+    neg_g = _group_class_weights(prep, pair_weights, 0)
+    total = float(neg_g.sum())
+    if total < min_trials:
+        return np.nan
+    cum = np.cumsum(neg_g)
+    idx = np.where(cum > float(far)*total)[0]
+    if len(idx) == 0:
+        return float(np.nextafter(prep["group_scores"][-1], -np.inf))
+    # Conservative threshold: reject the entire score-tie group crossing the FAR budget.
+    return float(np.nextafter(prep["group_scores"][int(idx[0])], np.inf))
+
+
+def _weighted_rates_at_threshold(prep, pair_weights, threshold):
+    pos_g = _group_class_weights(prep, pair_weights, 1)
+    neg_g = _group_class_weights(prep, pair_weights, 0)
+    pos_total = pos_g.sum(); neg_total = neg_g.sum()
+    if pos_total <= 0:
+        tar = np.nan
+    else:
+        tar = float(pos_g[prep["group_scores"] >= threshold].sum()/pos_total*100.0)
+    if neg_total <= 0:
+        fmr = np.nan
+    else:
+        fmr = float(neg_g[prep["group_scores"] >= threshold].sum()/neg_total*100.0)
+    return tar, fmr
+
+
+def _calc_cluster_metrics(val_prep, test_prep, val_w, test_w):
+    eer, auc, _, _ = _weighted_eer_auc(test_prep, test_w)
+    out = {"EER_pct":100.0*eer if np.isfinite(eer) else np.nan, "AUC":auc}
+    for far, suffix in ((0.01,"0.01"),(0.001,"0.001")):
+        thr = _weighted_threshold_far(val_prep, val_w, far, CFG["MIN_VAL_IMPOSTORS_FOR_FAR"])
+        if np.isfinite(thr):
+            tar, fmr = _weighted_rates_at_threshold(test_prep, test_w, thr)
+        else:
+            tar, fmr = np.nan, np.nan
+        out[f"TAR_at_FAR_{suffix}_pct"] = tar
+        out[f"FMR_test_at_FAR_{suffix}_pct"] = fmr
+    return out
+
+
+def load_raw_pair_records():
+    records = {}
+    if not RAW_SCORE_DIR.exists():
+        return records
+    for path in RAW_SCORE_DIR.glob("*.npz"):
+        try:
+            with np.load(path, allow_pickle=False) as z:
+                ds = str(z["dataset"].item()); method = str(z["method"].item())
+                if "iris" in ds.lower():
+                    continue
+                seed = int(z["seed"].item()); modality = str(z["modality"].item())
+                if method not in CLUSTER_BOOTSTRAP_METHODS:
+                    continue
+                universe = z["subject_universe"].astype(str)
+                subject_to_idx = {str(x):i for i,x in enumerate(universe)}
+                for protocol in ("different_identity", "different_subject"):
+                    p = f"{protocol}__"
+                    needed = [p+f"{sp}__{col}" for sp in ("val","test") for col in ("y","score","subject_i","subject_j")]
+                    if not all(k in z for k in needed):
+                        continue
+                    val = _prepare_cluster_split(z[p+"val__y"],z[p+"val__score"],z[p+"val__subject_i"],z[p+"val__subject_j"],subject_to_idx)
+                    test = _prepare_cluster_split(z[p+"test__y"],z[p+"test__score"],z[p+"test__subject_i"],z[p+"test__subject_j"],subject_to_idx)
+                    records[(ds,method,seed,protocol)] = {"dataset":ds,"method":method,"seed":seed,"modality":modality,
+                        "universe":universe,"subject_to_idx":subject_to_idx,"val":val,"test":test,
+                        "file":str(path)}
+        except Exception as exc:
+            log("[RAW SCORE DOSYASI ATLANDI]",path,type(exc).__name__,exc)
+    return records
+
+
+def _cluster_bootstrap_for_dataset(dataset, records, B=1000, random_seed=20261121):
+    rng = np.random.default_rng(random_seed)
+    methods = sorted({k[1] for k in records if k[0] == dataset and k[1] in CLUSTER_BOOTSTRAP_METHODS})
+    if not methods:
+        return pd.DataFrame(), pd.DataFrame()
+    # Shared universe is essential: the same resampled person multiplicities are applied
+    # to every method and every seed, preserving paired/cross-seed person dependence.
+    exemplar = next(v for k,v in records.items() if k[0] == dataset)
+    universe = np.asarray(sorted(set(exemplar["universe"].astype(str))), dtype=str)
+    n_people = len(universe)
+    subject_to_idx = {str(x):i for i,x in enumerate(universe)}
+    # Build available seed records, re-indexing if a raw file has a differently ordered universe.
+    items = {}
+    for method in methods:
+        for seed in SEEDS:
+            for protocol in ("different_identity","different_subject"):
+                key = (dataset,method,int(seed),protocol)
+                if key not in records:
+                    continue
+                rec = records[key]
+                if set(rec["universe"].astype(str)) != set(universe):
+                    log("[BOOTSTRAP ATLANDI] Subject universe mismatch:",key)
+                    continue
+                if list(rec["universe"].astype(str)) != list(universe):
+                    # Re-prepare cluster indices using common sorted universe.
+                    rec2 = {**rec}
+                    with np.load(rec["file"],allow_pickle=False) as z:
+                        p=f"{protocol}__"
+                        rec2["val"]=_prepare_cluster_split(z[p+"val__y"],z[p+"val__score"],z[p+"val__subject_i"],z[p+"val__subject_j"],subject_to_idx)
+                        rec2["test"]=_prepare_cluster_split(z[p+"test__y"],z[p+"test__score"],z[p+"test__subject_i"],z[p+"test__subject_j"],subject_to_idx)
+                    rec=rec2
+                items[(method,int(seed),protocol)] = rec
+    # Metric store per model/protocol/seed: [bootstrap replicate, seed position].
+    metric_names = ["EER_pct","AUC","TAR_at_FAR_0.01_pct","TAR_at_FAR_0.001_pct"]
+    method_seed_protocol = sorted(items)
+    boot = {k:{m:np.full(B,np.nan,dtype=np.float64) for m in metric_names} for k in method_seed_protocol}
+    point = {k:{} for k in method_seed_protocol}
+    ones = np.ones(n_people,dtype=np.float64)
+    for k,rec in items.items():
+        vw=_pair_cluster_weights(rec["val"],ones); tw=_pair_cluster_weights(rec["test"],ones)
+        point[k]=_calc_cluster_metrics(rec["val"],rec["test"],vw,tw)
+    for b in range(B):
+        draw = rng.integers(0,n_people,size=n_people)
+        multiplicities = np.bincount(draw,minlength=n_people).astype(np.float64)
+        for k,rec in items.items():
+            vw=_pair_cluster_weights(rec["val"],multiplicities)
+            tw=_pair_cluster_weights(rec["test"],multiplicities)
+            mm=_calc_cluster_metrics(rec["val"],rec["test"],vw,tw)
+            for metric in metric_names:
+                boot[k][metric][b]=mm.get(metric,np.nan)
+        if (b+1)%100==0:
+            log(f"  Cluster bootstrap {dataset}: {b+1}/{B}")
+    ci_rows=[]
+    for method in methods:
+        for protocol in ("different_identity","different_subject"):
+            keys=[(method,int(seed),protocol) for seed in SEEDS if (method,int(seed),protocol) in items]
+            if not keys:
+                continue
+            nseed=len(keys)
+            for metric in metric_names:
+                point_vals=np.asarray([point[k].get(metric,np.nan) for k in keys],float)
+                point_mean=float(np.nanmean(point_vals)) if np.isfinite(point_vals).any() else np.nan
+                boot_mat=np.column_stack([boot[k][metric] for k in keys])
+                with np.errstate(invalid="ignore"):
+                    boot_mean=np.nanmean(boot_mat,axis=1)
+                good=boot_mean[np.isfinite(boot_mean)]
+                lo,hi=(np.quantile(good,[0.025,0.975]) if len(good)>=max(50,int(.7*B)) else (np.nan,np.nan))
+                ci_rows.append({"dataset":dataset,"method":method,"protocol":protocol,"metric":metric,
+                                "mean_over_seeds":point_mean,"bootstrap_CI95_low":float(lo),"bootstrap_CI95_high":float(hi),
+                                "n_seed":nseed,"bootstrap_replicates":B,
+                                "status":"COMPLETE_5_SEEDS" if nseed==5 and np.isfinite(lo) else "PROVISIONAL_INCOMPLETE_SEEDS_OR_REPLICATES"})
+    # Pre-specified paired comparisons: G4 architectures and matched G3->G4 fine-tuning.
+    comparisons = [
+        ("FT ResNet50+ArcFace","FT ConvNeXtV2-T+ArcFace"),
+        ("FT ResNet50+ArcFace","FT DINOv2-S+ArcFace"),
+        ("FT ConvNeXtV2-T+ArcFace","FT DINOv2-S+ArcFace"),
+        ("ResNet50 (ImageNet)","FT ResNet50+ArcFace"),
+        ("ConvNeXtV2-T (IN22k)","FT ConvNeXtV2-T+ArcFace"),
+        ("DINOv2 ViT-S/14","FT DINOv2-S+ArcFace"),
+    ]
+    test_rows=[]
+    for protocol in ("different_identity","different_subject"):
+        for method_a,method_b in comparisons:
+            common=[int(seed) for seed in SEEDS if (method_a,int(seed),protocol) in items and (method_b,int(seed),protocol) in items]
+            if len(common)<MIN_SEEDS_FOR_PAIRED_CLUSTER_TEST:
+                continue
+            # Verify exactly the same validation/test pair design before calling a comparison paired.
+            design_ok = True
+            for seed in common:
+                ra=items[(method_a,seed,protocol)]; rb=items[(method_b,seed,protocol)]
+                for split_name in ("val","test"):
+                    aa=ra[split_name]; bb=rb[split_name]
+                    if not (np.array_equal(aa["y"],bb["y"]) and
+                            np.array_equal(aa["si"],bb["si"]) and
+                            np.array_equal(aa["sj"],bb["sj"])):
+                        design_ok=False
+                        break
+                if not design_ok:
+                    break
+            if not design_ok:
+                log("[PAIRED CLUSTER TEST SKIPPED: PAIR DESIGN MISMATCH]",dataset,method_a,method_b,protocol)
+                continue
+            for metric in ("EER_pct","AUC","TAR_at_FAR_0.01_pct","TAR_at_FAR_0.001_pct"):
+                vals_a=np.column_stack([boot[(method_a,s,protocol)][metric] for s in common])
+                vals_b=np.column_stack([boot[(method_b,s,protocol)][metric] for s in common])
+                delta_boot=np.nanmean(vals_a-vals_b,axis=1)
+                obs_a=np.mean([point[(method_a,s,protocol)].get(metric,np.nan) for s in common])
+                obs_b=np.mean([point[(method_b,s,protocol)].get(metric,np.nan) for s in common])
+                obs_delta=float(obs_a-obs_b)
+                good=delta_boot[np.isfinite(delta_boot)]
+                if len(good)>=max(50,int(.7*B)):
+                    lo,hi=np.quantile(good,[.025,.975])
+                    # Null-centred bootstrap test; reported as approximate bootstrap p.
+                    null_centered=good-np.mean(good)
+                    p=(1+np.sum(np.abs(null_centered)>=abs(obs_delta)))/(len(good)+1)
+                else:
+                    lo=hi=p=np.nan
+                test_rows.append({"dataset":dataset,"protocol":protocol,"metric":metric,
+                                  "method_A":method_a,"method_B":method_b,"A_minus_B":obs_delta,
+                                  "delta_CI95_low":float(lo),"delta_CI95_high":float(hi),
+                                  "bootstrap_p_approx":float(p),"n_common_seeds":len(common),
+                                  "bootstrap_replicates":B,
+                                  "status":"COMPLETE_5_SEEDS" if len(common)==5 and np.isfinite(p) else "PROVISIONAL_INCOMPLETE_SEEDS"})
+    test_df=pd.DataFrame(test_rows)
+    if not test_df.empty:
+        test_df["p_holm_within_dataset_protocol_metric"] = np.nan
+        for _, idx in test_df.groupby(["dataset","protocol","metric"]).groups.items():
+            idx=list(idx)
+            test_df.loc[idx,"p_holm_within_dataset_protocol_metric"] = holm_adjust(test_df.loc[idx,"bootstrap_p_approx"].to_numpy())
+        test_df["significant_holm_0_05"] = test_df["p_holm_within_dataset_protocol_metric"] < .05
+    return pd.DataFrame(ci_rows), test_df
+
+
+def run_cluster_bootstrap_all(B=None):
+    B=int(B or CLUSTER_BOOTSTRAP_REPLICATES)
+    records=load_raw_pair_records()
+    if not records:
+        log("[CLUSTER BOOTSTRAP] Ham pair-score NPZ bulunamadi. Eski ozet Excel'den cluster bootstrap hesaplanamaz.")
+        return pd.DataFrame(),pd.DataFrame()
+    ci_frames=[]; test_frames=[]
+    for dataset in sorted({k[0] for k in records}):
+        log("Cluster bootstrap basliyor:",dataset)
+        ci,tests=_cluster_bootstrap_for_dataset(dataset,records,B,CLUSTER_BOOTSTRAP_RANDOM_SEED+int(hashlib.sha256(dataset.encode("utf-8")).hexdigest()[:8],16)%100000)
+        if not ci.empty: ci_frames.append(ci)
+        if not tests.empty: test_frames.append(tests)
+    ci_all=pd.concat(ci_frames,ignore_index=True) if ci_frames else pd.DataFrame()
+    tests_all=pd.concat(test_frames,ignore_index=True) if test_frames else pd.DataFrame()
+    if not tests_all.empty:
+        tests_all["p_holm_global_by_metric"] = np.nan
+        for metric, idx in tests_all.groupby("metric").groups.items():
+            idx=list(idx)
+            tests_all.loc[idx,"p_holm_global_by_metric"] = holm_adjust(tests_all.loc[idx,"bootstrap_p_approx"].to_numpy())
+    atomic_csv(ci_all,OUTPUT_DIR/"CLUSTER_BOOTSTRAP_CI95.csv")
+    atomic_csv(tests_all,OUTPUT_DIR/"PAIRED_CLUSTER_BOOTSTRAP_TESTS_HOLM.csv")
+    return ci_all,tests_all
+
+
+def write_final_workbook(results,status,split_audit,audit,manifest,seed_tests,cluster_ci,cluster_tests):
+    summary=mean_std_summary(results)
+    if not summary.empty and "EER_pct_mean" in summary:
+        best=summary.sort_values("EER_pct_mean",na_position="last").groupby(["dataset","protocol"],as_index=False).first()
+    else:
+        best=pd.DataFrame()
+    save_excel(OUTPUT_DIR/"MAKALE1_THREE_MODALITY_FINAL.xlsx",{
+        "All_Seed_Results":results,"Summary_Mean_Std":summary,"Best_Per_Dataset":best,
+        "Task_Status":status,"Dataset_Audit":audit,"Split_Audit":split_audit,
+        "Seed_Paired_Tests_Holm":seed_tests,
+        "Cluster_Bootstrap_CI95":cluster_ci,
+        "Paired_Cluster_Tests":cluster_tests,
+        "Method_Implementation_Notes":METHOD_NOTES,
+        "Run_Settings":pd.DataFrame([{"setting":k,"value":str(v)} for k,v in CFG.items()]),
+    })
+
+
+def run_benchmark_session():
+    session_start=time.time()
+    if CLEAN_OUTPUT_AT_START and OUTPUT_DIR.exists():
+        shutil.rmtree(OUTPUT_DIR)
+    OUTPUT_DIR.mkdir(parents=True,exist_ok=True)
+    (OUTPUT_DIR/"cache"/"features").mkdir(parents=True,exist_ok=True)
+    (OUTPUT_DIR/"per_method").mkdir(parents=True,exist_ok=True)
+    RAW_SCORE_DIR.mkdir(parents=True,exist_ok=True)
+    _load_prior_pair_archives()
+    results=_load_prior_results()
+    status=pd.DataFrame()
+    split_audit=pd.DataFrame()
+    manifest=pd.DataFrame(); audit=pd.DataFrame()
+    task_list=[]; next_index=0; last_completed=None; new_done=0; stop_reason=""
+    log("Iris kapsam disi. Veri setleri:",list(DATASETS))
+    log("Onceki ozet sonuc satiri:",len(results))
+    log("Onceki raw pair-score dosyasi:",len(list(RAW_SCORE_DIR.glob('*.npz'))))
+    if not ANALYSIS_ONLY:
+        install_requirements()
+        try:
+            import torch
+            log("Hesaplama cihazi:",torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU")
+        except Exception:
+            log("Hesaplama cihazi belirlenemedi")
+
+        task_list=[]
+        for ds_name,ds_cfg in DATASETS.items():
+            for method,group,kind in methods_for_modality(ds_cfg["modality"]):
+                for seed in SEEDS:
+                    task_list.append({"dataset":ds_name,"method":method,"group":group,"kind":kind,"seed":int(seed)})
+        task_keys=[_task_key(t) for t in task_list]
+        start_key=(str(START_DATASET),str(START_METHOD),int(START_SEED))
+        if start_key not in task_keys:
+            raise ValueError(f"START_* gorevi bulunamadi: {start_key}. Veri seti ve yontem adini NEXT_RUN.txt ile ayni yazin.")
+        start_index=task_keys.index(start_key)
+        log("Toplam planli gorev:",len(task_list),"| baslangic:",start_key)
+        dataset_frames={}; row_indices={}; last_completed=None; new_done=0; next_index=start_index; stop_reason=""
+
+        for idx in range(start_index,len(task_list)):
+            task=task_list[idx]; ds=task["dataset"]; method=task["method"]; seed=int(task["seed"])
+            raw_path=_raw_pair_path(ds,method,seed)
+            has_summary=_has_completed_rows(results,ds,method,seed)
+            has_raw=raw_path.exists()
+            if has_summary and has_raw and SKIP_COMPLETED_WITH_RAW:
+                log("[ATLANDI: OZET + HAM SKOR MEVCUT]",ds,method,seed)
+                next_index=idx+1
+                continue
+            if has_summary and not has_raw:
+                rebuild=(REBUILD_MISSING_RAW_SCORES and method in REBUILD_RAW_SCORE_METHODS)
+                if not rebuild:
+                    log("[ATLANDI: ESKI OZET VAR, HAM SKOR YOK]",ds,method,seed,
+                        "Cluster bootstrap icin ham skor arsivini yeniden uretmek gerekebilir.")
+                    next_index=idx+1
+                    continue
+                log("[HAM SKOR ICIN YENIDEN CALISTIR]",ds,method,seed)
+
+            elapsed_h=(time.time()-session_start)/3600.0
+            remaining=float(MAX_SESSION_HOURS)-elapsed_h
+            if task["kind"]=="finetune": min_need=MIN_REMAINING_HOURS_FOR_FINETUNE
+            elif task["kind"] in ("deep","facenet"): min_need=MIN_REMAINING_HOURS_FOR_DEEP
+            elif method=="Minutiae (CN-based)": min_need=MIN_REMAINING_HOURS_FOR_MINUTIAE
+            elif task["kind"] in ("lbp","mslbp","hog","gabor","lpq","fingercode","compcode","ordinal"): min_need=MIN_REMAINING_HOURS_FOR_HANDCRAFTED
+            else: min_need=MIN_REMAINING_HOURS_TO_START_TASK
+            if remaining<min_need:
+                stop_reason=f"Guvenli sure siniri: kalan {remaining:.2f} saat; yeni gorev icin gereken {min_need:.2f} saat."
+                next_index=idx; break
+
+            next_index=idx
+            task_wall_start=time.time()
+            task_list_for_next=task_list
+            write_next_run(task_list_for_next,idx,last_completed,
+                           f"Calisiyor: {ds} | {method} | seed={seed}",new_done)
+            try:
+                log("\n"+"#"*76); log("BASLIYOR:",ds,"|",method,"| seed=",seed,"|",task["group"])
+                if ds not in dataset_frames:
+                    part_manifest,part_audit=build_manifest([ds])
+                    if part_manifest.empty:
+                        raise RuntimeError(f"{ds}: veri yolu bulunamadi veya dosyalar ayrisamadi. Audit: {part_audit.to_dict('records')}")
+                    d=filter_min_samples(part_manifest,CFG["MIN_SAMPLES_PER_IDENTITY"])
+                    if d.empty or d.subject.nunique()<5:
+                        raise RuntimeError(f"{ds}: yeterli kisi/kimlik yok.")
+                    dataset_frames[ds]=d.reset_index(drop=True)
+                    row_indices[ds]={p:i for i,p in enumerate(dataset_frames[ds].path.astype(str))}
+                    manifest=pd.concat([manifest,part_manifest],ignore_index=True,sort=False) if not manifest.empty else part_manifest
+                    audit=pd.concat([audit,part_audit],ignore_index=True,sort=False) if not audit.empty else part_audit
+                    atomic_csv(manifest,OUTPUT_DIR/"manifest.csv"); atomic_csv(audit,OUTPUT_DIR/"dataset_audit.csv")
+                df=dataset_frames[ds]; modality=str(df.modality.iloc[0]); row_index=row_indices[ds]
+                tr,va,te=subject_split(df,seed,CFG["SPLIT_FRACS"])
+                split_row={"dataset":ds,"seed":seed,"train_subjects":tr.subject.nunique(),"validation_subjects":va.subject.nunique(),
+                           "test_subjects":te.subject.nunique(),"train_images":len(tr),"validation_images":len(va),"test_images":len(te),
+                           "subject_overlap_train_val":len(set(tr.subject)&set(va.subject)),
+                           "subject_overlap_train_test":len(set(tr.subject)&set(te.subject)),
+                           "subject_overlap_val_test":len(set(va.subject)&set(te.subject))}
+                split_audit=pd.concat([split_audit,pd.DataFrame([split_row])],ignore_index=True)
+
+                ft_embedder=None; all_features=None; ft_seconds=np.nan; feature_ms=np.nan
+                if task["kind"]=="finetune":
+                    ft_cfg=next(x for x in FT_MODELS if x[0]==method)
+                    tft=time.time(); ft_embedder=finetune_model(tr,modality,ft_cfg[1],seed); ft_seconds=time.time()-tft
+                else:
+                    cpath=feature_cache_path(ds,method)
+                    paths=df.path.astype(str).tolist(); sigs=df.md5.astype(str).tolist()
+                    cached=load_feature_cache(cpath,paths,sigs)
+                    if cached is not None:
+                        all_features,feature_ms=cached; log("Feature cache kullaniliyor:",cpath.name)
+                    else:
+                        tf=time.time()
+                        if task["kind"] in ("deep","facenet"):
+                            if task["kind"]=="facenet":
+                                if not ensure_package("facenet-pytorch","facenet_pytorch",("--no-deps",)):
+                                    raise RuntimeError("facenet-pytorch yuklenemedi.")
+                                embedder=facenet_embedder(method)
+                            else:
+                                mn,_=ZS_MODELS[method]; model,msize,mean,std=create_timm_model(mn,CFG["PRETRAINED"])
+                                embedder=DeepEmbedder(model,msize,mean,std,get_device())
+                            try: all_features=embedder.embed_paths(paths,modality,CFG["BATCH_SIZE"])
+                            finally:
+                                del embedder; gc.collect()
+                                try:
+                                    import torch
+                                    if torch.cuda.is_available(): torch.cuda.empty_cache()
+                                except Exception: pass
+                        else:
+                            all_features=compute_handcrafted_all(method,df,modality)
+                        feature_ms=1000.0*(time.time()-tf)/max(1,len(df))
+                        save_feature_cache(cpath,paths,sigs,all_features,feature_ms)
+                task_rows=evaluate_method_for_seed(method,task["group"],task["kind"],modality,all_features,tr,va,te,row_index,seed,
+                    ft_embedder=ft_embedder,feature_ms_per_image=feature_ms,fine_tuning_seconds=ft_seconds,dataset_name=ds)
+                for r in task_rows:
+                    r["task_status"]="COMPLETED"; r["task_seconds"]=round(time.time()-task_wall_start,2)
+                # Replace any earlier summary for this exact task, then append the regenerated records.
+                if not results.empty:
+                    keep=~((results.dataset.astype(str)==ds)&(results.method.astype(str)==method)&
+                           (pd.to_numeric(results.seed,errors="coerce")==seed))
+                    results=results.loc[keep].copy()
+                results=pd.concat([results,pd.DataFrame(task_rows)],ignore_index=True,sort=False)
+                status_row=pd.DataFrame([{"dataset":ds,"method":method,"group":task["group"],"kind":task["kind"],"seed":seed,
+                    "status":"COMPLETED","elapsed_seconds":round(time.time()-task_wall_start,2),
+                    "completed_at":time.strftime("%Y-%m-%d %H:%M:%S"),"raw_scores_saved":True,"error":""}])
+                last_completed=task.copy(); new_done+=1; next_index=idx+1
+                if ft_embedder is not None: del ft_embedder
+                if all_features is not None: del all_features
+                gc.collect()
+                try:
+                    import torch
+                    if torch.cuda.is_available(): torch.cuda.empty_cache()
+                except Exception: pass
+                # Persist after every completed seed task.
+                write_progress(results,status,split_audit,audit,manifest,current_task=task)
+                write_pair_score_archive()
+                log("GOREV TAMAMLANDI:",ds,method,"seed",seed)
+                for rr in task_rows:
+                    log(f"  {rr['protocol']}: EER={rr.get('EER_pct',np.nan):.3f}% AUC={rr.get('AUC',np.nan):.5f} Rank1={rr.get('Rank1_pct',np.nan):.2f}%")
+                write_next_run(task_list,next_index,last_completed,"",new_done)
+            except Exception as exc:
+                tb=traceback.format_exc(); err=f"{type(exc).__name__}: {exc}"
+                log("[GOREV HATASI]",ds,method,seed,err); traceback.print_exc()
+                with open(OUTPUT_DIR/"failure_tracebacks.txt","a",encoding="utf-8") as f:
+                    f.write("\n"+"="*88+f"\nTASK={ds}|{method}|{seed}\n"+tb)
+                status=pd.concat([status,pd.DataFrame([{"dataset":ds,"method":method,"group":task["group"],"kind":task["kind"],
+                    "seed":seed,"status":"FAILED","elapsed_seconds":round(time.time()-task_wall_start,2),
+                    "completed_at":time.strftime("%Y-%m-%d %H:%M:%S"),"raw_scores_saved":False,"error":err[:1500]}])],ignore_index=True)
+                stop_reason=f"Gorev hatasi; ayni model/seed yeniden denenmeli: {err[:350]}"
+                next_index=idx
+                write_progress(results,status,split_audit,audit,manifest,current_task=task)
+                write_next_run(task_list,next_index,last_completed,stop_reason,new_done)
+                break
+
+    # Always run seed-level tests from all loaded/created summary rows.
+    log("Seed-eslestirilmis testler hesaplaniyor...")
+    seed_tests=paired_seed_tests(results)
+    atomic_csv(seed_tests,OUTPUT_DIR/"SEED_LEVEL_PAIRED_TESTS_HOLM.csv")
+    # Cluster bootstrap only uses actual saved paired trial scores.
+    log("Kisi-kumeli bootstrap ve paired cluster testleri basliyor...")
+    cluster_ci,cluster_tests=run_cluster_bootstrap_all(CLUSTER_BOOTSTRAP_REPLICATES)
+    write_pair_score_archive()
+    write_final_workbook(results,status,split_audit,audit,manifest,seed_tests,cluster_ci,cluster_tests)
+    # CSV outputs for all tables
+    atomic_csv(results,OUTPUT_DIR/"seed_results.csv")
+    atomic_csv(status,OUTPUT_DIR/"task_status.csv")
+    atomic_csv(split_audit,OUTPUT_DIR/"split_audit.csv")
+    atomic_csv(audit,OUTPUT_DIR/"dataset_audit.csv")
+    # Report tasks with summary but without raw pair archive: cannot be cluster bootstrapped.
+    missing=[]
+    if not results.empty:
+        for (ds,method,seed),_ in results.groupby(["dataset","method","seed"]):
+            if not _raw_pair_path(ds,method,int(seed)).exists():
+                selected = method in CLUSTER_BOOTSTRAP_METHODS
+                missing.append({"dataset":ds,"method":method,"seed":int(seed),
+                                "status":"MISSING_RAW_FOR_CLUSTER_BOOTSTRAP" if selected else "SEED_LEVEL_ONLY_NOT_SELECTED_FOR_CLUSTER_BOOTSTRAP",
+                                "action":"RECOMPUTE_THIS_MODEL_SEED" if selected else "ADD_METHOD_TO_CLUSTER_BOOTSTRAP_METHODS_IF_REQUIRED"})
+    atomic_csv(pd.DataFrame(missing),OUTPUT_DIR/"RAW_SCORE_MISSING_REPORT.csv")
+    total_h=(time.time()-session_start)/3600.0
+    summary_lines=["MAKALE 1 - THREE MODALITY CLUSTERED INFERENCE SESSION",
+                   f"Date: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                   "Included datasets: CASIA-FaceV5, CASIA-FingerprintV5, CASIA-Palm",
+                   "Iris: EXCLUDED",f"Rows in seed_results.csv: {len(results)}",
+                   f"Raw pair-score NPZ count: {len(list(RAW_SCORE_DIR.glob('*.npz')))}",
+                   f"Cluster bootstrap replicates: {CLUSTER_BOOTSTRAP_REPLICATES}",
+                   f"Cluster bootstrap CI rows: {len(cluster_ci)}",f"Paired cluster tests: {len(cluster_tests)}",
+                   f"Elapsed hours: {total_h:.2f}","", "NEXT_RUN.txt has the next manual task coordinates.",
+                   "Use PRIOR_RESULT_FILES and PRIOR_PAIR_SCORE_ZIPS in the next session to retain prior outputs."]
+    (OUTPUT_DIR/"STATISTICAL_ANALYSIS_README.txt").write_text("\n".join(summary_lines)+"\n",encoding="utf-8")
+    write_next_run(task_list,next_index,last_completed,stop_reason,new_done)
+    log("TUM CIKTILAR:",OUTPUT_DIR)
+    for name in ["MAKALE1_THREE_MODALITY_FINAL.xlsx","seed_results.csv","task_status.csv","SEED_LEVEL_PAIRED_TESTS_HOLM.csv",
+                 "CLUSTER_BOOTSTRAP_CI95.csv","PAIRED_CLUSTER_BOOTSTRAP_TESTS_HOLM.csv","PAIR_SCORE_ARCHIVE.zip",
+                 "RAW_SCORE_MISSING_REPORT.csv","NEXT_RUN.txt","STATISTICAL_ANALYSIS_README.txt"]:
+        log(" -",OUTPUT_DIR/name)
+    shutil.rmtree(OUTPUT_DIR/"cache",ignore_errors=True)
+    return results
+
+# =============================================================================
+# 15) ANA GIRIS NOKTASI - TEK DOSYA
+# =============================================================================
+if __name__ == "__main__":
+    run_benchmark_session()
